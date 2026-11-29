@@ -212,9 +212,26 @@ def open_app_window(url: str, wait_s: float = 0.0, allow_launch: bool = True) ->
         _LAST_APP_LAUNCH = now
     exe = edge_path()
     if exe:
+        # ★ 2026-11-29 根治：控制台用【独立 user-data-dir】，与日常 Edge 彻底隔离。
+        #   之前不带该参数时，若用户日常 Edge 正开着（里面是学习通标签），
+        #   `msedge --app=<本地URL>` 会被转发给已有 Edge 主进程，对方把自己的
+        #   窗口（含学习通）带到前台 —— 表现就是「连点 bat 弹出浏览器里的学习通」。
+        #   独立 profile 后：控制台是独立进程，会话恢复只作用于它自己，
+        #   且里面永远只有本地控制台页，不可能出现学习通。
+        profile = LOGS / "edge-profile"
         try:
-            subprocess.Popen([str(exe), f"--app={u}", "--window-size=1460,960",
-                              "--no-first-run", "--no-default-browser-check"])
+            profile.mkdir(parents=True, exist_ok=True)
+            subprocess.Popen([
+                str(exe),
+                f"--user-data-dir={profile}",
+                f"--app={u}",
+                "--window-size=1460,960",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-session-crashed-bubble",
+                "--hide-crash-restore-bubble",
+            ])
+            print(f"已用独立 profile 打开控制台: {profile}")
             return True
         except OSError:
             pass
@@ -355,7 +372,7 @@ def parse_progress(lines: list[str]) -> dict:
 
 def version() -> str:
     try:
-        return (ROOT / "VERSION").read_text(encoding="utf-8").strip() or "1.2.4"
+        return (ROOT / "VERSION").read_text(encoding="utf-8").strip() or "1.2.5"
     except OSError:
         return "1.1.3"
 
@@ -793,8 +810,11 @@ def main() -> int:
         print("找不到 .venv\\Scripts\\python.exe，请先运行 setup.bat")
         return 1
     quiet = "--no-browser" in sys.argv
+    # 诊断：每次启动都记一行，含时间戳与 pid，出问题时可直接看决策链
+    print(f"[启动诊断] {time.strftime('%Y-%m-%d %H:%M:%S')} pid={os.getpid()} "
+          f"argv={sys.argv[1:]} quiet={quiet}")
     if not acquire_instance_mutex():
-        print("已有控制台实例正在启动或运行，正在切换到已有窗口")
+        print("已有控制台实例正在启动或运行，正在切换到已有窗口（本进程不开浏览器）")
         if not quiet:
             # 抢锁失败 = 我只是连点产生的多余进程：只等窗口出现并聚焦，
             # 绝不自己启动浏览器。开窗由持锁的首个实例负责，

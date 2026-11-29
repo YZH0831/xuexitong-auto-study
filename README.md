@@ -3,21 +3,34 @@
 ![CI](https://github.com/YZH0831/xuexitong-auto-study/actions/workflows/ci.yml/badge.svg)
 ![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)
 ![License](https://img.shields.io/badge/license-GPL--3.0-green)
-![Version](https://img.shields.io/badge/version-v1.1.3-orange)
+![Version](https://img.shields.io/badge/version-v1.2.7-orange)
 
 > 用 **真实浏览器**（Playwright 驱动本机 Edge）完成学习通/超星课程的视频、音频、课件、章节测验，
 > 带**字体混淆解码**、**选项顺序对齐**、**题库→大模型→双源搜题→兜底推理**四级答题链路，
-> 以及**环境自检 / 密钥图形设置 / 密钥扫描**等工程化配套。
-> 2026-11-23 安全审计修复：提交成功必须有请求或页面变化证据；结果页只认明确正确标记，
-> 同等级新证据可纠正旧答案；多选必须完整核对；人工作答超时不再谎称完成。
+> 以及**环境自检 / 密钥图形设置 / 密钥扫描 / 本地 Web 控制台**等工程化配套。
+> 网络波动弹出「选择线路」时自动切换公网/本校线路，视频不再停在 0 进度干等超时；
+> 双击桌面入口即可打开控制台，不误弹浏览器里的学习通。
+> 提交成功必须有请求或页面变化证据；多选完整核对；人工作答超时不再谎称完成。
 
 > **EN** · Automate Chaoxing / Xuexitong (超星学习通) courses with a real browser (Playwright + Edge):
 > video, audio, documents and quizzes, with encrypted-font decoding, option-order alignment,
-> a 4-tier answer pipeline, auto-relogin and anti-detection. Hardened submission evidence and
-> answer-bank integrity. Windows/macOS/Linux, GPL-3.0.
+> a 4-tier answer pipeline, auto-relogin and anti-detection. Auto-switches video network lines,
+> local web console, hardened submission evidence and answer-bank integrity.
+> Windows/macOS/Linux, GPL-3.0.
 
-当前版本：**v1.1.3**（2026-11-23）｜平台：Windows 10/11（另有 macOS/Linux 的 `.sh` 脚本）｜许可：GPL-3.0
+当前版本：**v1.2.7**（2026-11-29）｜平台：Windows 10/11（另有 macOS/Linux 的 `.sh` 脚本）｜许可：GPL-3.0
 GitHub 仓库：https://github.com/YZH0831/xuexitong-auto-study
+
+## 更新说明
+
+当前 **v1.2.7**（2026-11-29）已在 [Releases](https://github.com/YZH0831/xuexitong-auto-study/releases) 发布，下载 `chaoxing-auto-study-v1.2.7.zip` 解压覆盖即可升级（`config.yaml` 等本地配置不会被覆盖）。
+
+- **v1.2.7**：播放器弹「网络链接错误 → 选择线路」时自动依次切换公网1/公网2/本校，解决视频停在 0 进度干等 2 小时超时。
+- **v1.2.6**：修复窗口关闭后服务仍存活时控制台无法重新打开。
+- **v1.2.5**：控制台 Edge 改用独立 profile，与日常 Edge 隔离，双击入口不再误弹学习通窗口。
+- **v1.2.4**：彻底禁止抢锁失败实例启动浏览器。
+
+完整历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -154,7 +167,7 @@ fonttools>=4.60       # 解析加密字体（题面还原）
 
 ```
 ============================================================
-               学习通自动化助手  v1.1.2
+               学习通自动化助手  v1.2.7
 ============================================================
    大模型答题：[已启用] deepseek-flash  sk-e98***2099
 ------------------------------------------------------------

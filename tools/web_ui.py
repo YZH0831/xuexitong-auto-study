@@ -814,12 +814,21 @@ def main() -> int:
     print(f"[启动诊断] {time.strftime('%Y-%m-%d %H:%M:%S')} pid={os.getpid()} "
           f"argv={sys.argv[1:]} quiet={quiet}")
     if not acquire_instance_mutex():
-        print("已有控制台实例正在启动或运行，正在切换到已有窗口（本进程不开浏览器）")
+        print("已有控制台实例正在启动或运行，正在切换到已有窗口")
         if not quiet:
-            # 抢锁失败 = 我只是连点产生的多余进程：只等窗口出现并聚焦，
-            # 绝不自己启动浏览器。开窗由持锁的首个实例负责，
-            # 这样连点再快也不会冒出第二个 Edge / 默认浏览器会话。
-            if not wait_for_window(3.0):
+            # 先尝试聚焦已有窗口（连点场景，绝大多数情况走这里）
+            if wait_for_window(1.5):
+                return 0
+            # ★ 2026-11-29 修复死锁：持锁的服务进程还活着，但它的窗口已被关掉，
+            #   而它自己不会再开窗；若这里也只聚焦不开窗，就谁都打不开控制台了。
+            #   确认服务确实在跑（find_running）后，由本进程补开一次窗口。
+            #   用的是独立 profile 的 open_app_window，不会带出日常 Edge 的学习通；
+            #   2 秒防抖挡住连点重复开窗。
+            port = find_running()
+            if port:
+                print(f"服务在跑但窗口已关闭，由本进程补开控制台窗口 :{port}")
+                open_app_window(f"http://127.0.0.1:{port}")
+            else:
                 print("另一个实例尚未就绪或窗口未出现，请稍后再点一次")
         return 0
     running = find_running()
@@ -827,7 +836,9 @@ def main() -> int:
         url = f"http://127.0.0.1:{running}"
         print(f"控制台已在运行：{url}")
         if not quiet:
-            open_app_window(url, wait_s=4.0, allow_launch=False)
+            if not wait_for_window(1.5):
+                # 持锁者是我，但窗口不在（上次窗口被关、服务残留）→ 补开
+                open_app_window(url)
         return 0
     port = pick_port()
     SERVER = ThreadingHTTPServer(("127.0.0.1", port), Handler)

@@ -159,14 +159,18 @@ def t_no_default_browser_fallback():
     assert "webbrowser.open(" not in seg, "open_app_window 里仍会打开默认浏览器"
 
 
-def t_main_loser_never_launches():
-    """抢锁失败分支只聚焦窗口，不启动浏览器。"""
+def t_main_loser_only_reopens_confirmed_service():
+    """抢锁失败分支：先聚焦；只有确认服务在跑但窗口没了才补开，绝不盲目开浏览器。"""
     src = (ROOT / "tools" / "web_ui.py").read_text(encoding="utf-8")
     seg = src[src.find("if not acquire_instance_mutex():"):]
     seg = seg[:seg.find("running = find_running()")]
-    assert "wait_for_window(" in seg, "应等已有窗口出现"
-    assert "open_app_window(" not in seg, "抢锁失败的实例不应自己开浏览器"
-    assert "尚未就绪" in seg, "窗口没出现时应提示"
+    assert "wait_for_window(" in seg, "应先尝试聚焦已有窗口"
+    assert "find_running()" in seg, "补开前必须确认服务确实在跑"
+    # open_app_window 只能在 find_running() 返回端口之后调用
+    i_find = seg.find("port = find_running()")
+    i_open = seg.find("open_app_window(f\"http://127.0.0.1:{port}\")")
+    assert i_find >= 0 and i_open > i_find, "补开窗口必须在确认服务端口之后"
+    assert "尚未就绪" in seg, "服务未就绪时应提示而非开窗"
 
 
 def t_run_is_serialized():
@@ -188,7 +192,7 @@ check("外部地址不启动浏览器", t_external_url_launches_nothing)
 check("只聚焦模式不启动浏览器", t_focus_only_never_launches)
 check("连点开窗有 2 秒防抖", t_debounce_blocks_double_launch)
 check("不再调用默认浏览器兜底", t_no_default_browser_fallback)
-check("抢锁失败实例只聚焦", t_main_loser_never_launches)
+check("抢锁失败仅在服务确认在跑时补开窗口", t_main_loser_only_reopens_confirmed_service)
 check("运行任务启动已串行化", t_run_is_serialized)
 
 print("\n" + "=" * 60)

@@ -96,6 +96,20 @@ TIP_SELECTORS = [
     '[class*="tips"] [class*="close"]',
 ]
 
+# 网络波动时播放器会弹出「网络链接错误」层，要求选择线路（公网1 / 公网2 / 本校）。
+# 不处理的话进度会一直停在 0，直到播放超时才退出（实测白等 2 小时）。
+NET_ERROR_HINTS = (
+    "网络链接错误", "网络连接错误", "网络异常", "网络错误",
+    "网络不给力", "加载失败", "视频加载失败", "播放失败",
+    "切换线路", "选择线路", "线路切换", "请更换线路", "视频源异常",
+)
+# 三条线路依次尝试；同一条的常见写法都列上，避免全角/空格差异漏点。
+LINE_ALIASES = (
+    ("公网1", "公网 1", "公网１", "线路1", "线路一"),
+    ("公网2", "公网 2", "公网２", "线路2", "线路二"),
+    ("本校", "校园网", "内网"),
+)
+
 
 def find_player_frame(page, timeout_s=20):
     """优先返回 URL 含 modules/video 的播放器 frame。"""
@@ -331,6 +345,73 @@ def _text_of(el):
         return ""
 
 
+def _click_line_label(frame, aliases):
+    """在当前 frame 内点击一组线路别名，返回 (是否点到, 命中的文本)。"""
+    for alias in aliases:
+        for sel in (f'text="{alias}"', f'button:has-text("{alias}")',
+                    f'a:has-text("{alias}")', f'li:has-text("{alias}")',
+                    f'span:has-text("{alias}")'):
+            try:
+                loc = frame.locator(sel)
+                n = min(loc.count(), 6)
+            except Exception:  # noqa: BLE001
+                continue
+            for i in range(n):
+                el = loc.nth(i)
+                try:
+                    if not el.is_visible(timeout=400):
+                        continue
+                    txt = (el.inner_text(timeout=600) or "").strip()
+                    # 只点按钮/标签本身，不点裹着大段说明的祖先容器
+                    if alias not in txt or len(txt) > len(alias) + 6:
+                        continue
+                    el.click(timeout=2000)
+                    return True, alias
+                except Exception:  # noqa: BLE001
+                    continue
+    return False, ""
+
+
+def switch_network_line(frame, log, index):
+    """按序点一条线路；菜单没展开时先点右下角当前线路/清晰度按钮。"""
+    if frame is None:
+        return False, ""
+    aliases = LINE_ALIASES[index]
+    ok, hit = _click_line_label(frame, aliases)
+    if ok:
+        return True, hit
+    for opener in ("本校", "标清", "公网1", "公网2", "线路"):
+        try:
+            if not _click_line_label(frame, (opener,))[0]:
+                continue
+            frame.wait_for_timeout(500)
+        except Exception:  # noqa: BLE001
+            continue
+        ok, hit = _click_line_label(frame, aliases)
+        if ok:
+            return True, hit
+    return False, ""
+
+
+def find_network_error(page):
+    """遍历所有 frame 找可见的网络错误提示，返回命中的 frame；没有则 None。"""
+    try:
+        frames = list(page.frames)
+    except Exception:  # noqa: BLE001
+        return None
+    for frame in frames:
+        for hint in NET_ERROR_HINTS:
+            try:
+                loc = frame.locator(f"text={hint}")
+                n = min(loc.count(), 4)
+                for i in range(n):
+                    if loc.nth(i).is_visible(timeout=300):
+                        return frame
+            except Exception:  # noqa: BLE001
+                continue
+    return None
+
+
 def solve_video_quiz(frame, log, solver, quiz_root=None):
     """尝试用外部答题器完成当前视频弹题，返回 (是否已提交, 说明)。
 
@@ -534,6 +615,9 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
     # 每 45 秒动一次鼠标：鼠标长时间静止时平台可能判为挂机、不计观看时长
     # （实测纯视频章节全部复核失败，而带测验的章节因做题时鼠标在动反而成功）
     alive_every = 45.0
+    # 网络线路自动切换：公网1 → 公网2 → 本校，每 10 秒查一次错误提示
+    line_attempt = 0
+    line_next_at = 15.0
 
     while True:
         # 平台弹出「多终端登录」提示：这条只是"有设备登入"的通知，本程序自身重新登录
@@ -710,6 +794,44 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
         else:
             stall = 0
         last_ct = ct
+
+        # 网络波动：播放器弹出「网络链接错误 → 选线路」会让进度永远停在 0，
+        # 不处理就只能干等到播放超时。依次点公网1 / 公网2 / 本校，
+        # 每条之间留 10 秒观察是否恢复；三轮都无效则冷却 1 分钟再试。
+        if elapsed >= line_next_at:
+            line_next_at = elapsed + 10.0
+            err_frame = find_network_error(page)
+            stalled_zero = elapsed > 40 and dur > 0 and ct < 0.5 and stall >= 4
+            if err_frame is not None or stalled_zero:
+                target = err_frame if err_frame is not None else frame
+                idx = line_attempt % len(LINE_ALIASES)
+                label = LINE_ALIASES[idx][0]
+                clicked, hit = switch_network_line(target, log, idx)
+                if not clicked and target is not frame:
+                    # 错误文案可能在主页面，线路按钮却在播放器 frame 里
+                    clicked, hit = switch_network_line(frame, log, idx)
+                if clicked:
+                    log.warning(f"  [网络] 播放异常 → 已点击线路「{label}」"
+                                f"（命中 {hit}；依次尝试 公网1→公网2→本校）")
+                    line_attempt += 1
+                    line_next_at = elapsed + 10.0
+                    if line_attempt >= len(LINE_ALIASES):
+                        line_attempt = 0
+                        line_next_at = elapsed + 60.0
+                    # 切线路会重建播放器元素，重新定位并 kick
+                    try:
+                        page.wait_for_timeout(1200)
+                        frame2, el2 = find_video_element(page, timeout_s=8)
+                        if el2 is not None:
+                            el, frame = el2, (frame2 or frame)
+                            _kick(el, rate, frame, log)
+                    except Exception as exc:  # noqa: BLE001
+                        log.debug(f"  切线路后重新定位播放器失败（忽略）: {str(exc)[:60]}")
+                    continue
+                log.debug(f"  [网络] 线路「{label}」未找到可点元素，稍后重试")
+                line_next_at = elapsed + 20.0
+            elif err_frame is None and ct > 0.5:
+                line_attempt = 0
 
         if elapsed > limit_s:
             return "failed", f"播放超时（{vcfg.timeout_per_video_min} 分钟），进度 {ct:.0f}s"

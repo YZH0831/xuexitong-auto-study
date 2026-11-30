@@ -572,29 +572,6 @@ def fetch_courses(force: bool = False) -> tuple[bool, str, list[dict]]:
     return True, f"已获取 {len(items)} 门课程", items
 
 
-_REFRESH_LOCK = threading.Lock()
-_last_refresh_try = 0.0
-
-
-def maybe_refresh_courses() -> bool:
-    """缓存缺失/过期时后台拉一次真实课程清单；5 分钟内最多一次，不阻塞页面。"""
-    global _last_refresh_try
-    now = time.time()
-    with _REFRESH_LOCK:
-        if now - _last_refresh_try < 300:
-            return False
-        _last_refresh_try = now
-
-    def _work():
-        try:
-            fetch_courses(force=False)
-        except Exception:  # noqa: BLE001
-            pass
-
-    threading.Thread(target=_work, daemon=True).start()
-    return True
-
-
 def open_target(target: str) -> tuple[bool, str]:
     if target == "logs":
         path = LOGS
@@ -702,15 +679,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": str(e)}, 500)
             return
         if p == "/api/courses":
+            # ★ 2026-11-30：打开「选择课程」只读缓存/历史日志，绝不自动拉课程。
+            #   以前这里会在缓存过期时后台跑 main.py --list-courses，Playwright
+            #   随即打开一个可见的 Edge 学习通页 —— 用户还没选课就弹出浏览器。
+            #   拉取一律走用户显式点击的 /api/courses/fetch。
             d = load_courses()
             ts = float(d.get("ts") or 0)
             stale = (not ts) or (time.time() - ts > COURSES_TTL_S)
-            refreshing = False
-            if stale and not external_active():
-                refreshing = maybe_refresh_courses()
             self._json({"items": d.get("items") or [], "ts": ts,
                         "source": d.get("source") or "",
-                        "stale": bool(stale), "refreshing": refreshing,
+                        "stale": bool(stale), "refreshing": False,
                         "need_refresh": bool(d.get("need_refresh"))})
             return
         if p == "/api/reports":

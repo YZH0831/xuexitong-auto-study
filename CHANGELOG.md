@@ -2,6 +2,29 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [1.2.8] - 2026-11-30
+
+修复「点控制台里的『选择课程』按钮、还没勾课就弹出 Edge 里的学习通」。
+
+### 根因
+
+v1.2.2/1.2.4/1.2.5 堵的是「双击 bat / 连点」那条开窗链；本次是另一条：
+`GET /api/courses` 在缓存过期（`ts=0` 或超过 1 小时）时会调
+`maybe_refresh_courses()`，后台起 `main.py --list-courses`，Playwright 以
+`headless=False` 打开可见的 Edge 学习通页去读课程。用户只是想看课程列表，
+浏览器就先弹了出来。`logs/run_20261130_200433.log` 记录了这次自动拉取。
+
+### 修复
+
+- `/api/courses` 改成纯读缓存/历史日志，不再自动拉课程；过期只返回
+  `stale=true`，由前端提示用户点「从平台拉取」。
+- 删除 `maybe_refresh_courses()` 及配套锁/节流变量；拉取课程的唯一入口是
+  用户显式点击的 `POST /api/courses/fetch`（仍会打开浏览器读课程，属预期行为）。
+- `web_ui.html` 的过期/日志快照提示同步改为「点『从平台拉取』获取最新」。
+- `tests/test_no_spurious_browser.py` 新增 2 项回归：模拟过期缓存调用
+  `/api/courses` 不得触发任何自动拉取；源码断言拉取接口只能显式调用。
+- 全量 23 个测试脚本通过。
+
 ## [1.2.7] - 2026-11-29
 
 修复网络波动时视频停在 0 进度、一直等到 120 分钟播放超时的问题。

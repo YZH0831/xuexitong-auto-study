@@ -512,7 +512,7 @@ function renderPicker(stale,source){
   const tip=document.createElement('div');
   tip.style.cssText='font-size:12.5px;color:#8a9ab8;line-height:1.7;margin-bottom:13px';
   if(pickerState.items.length){
-    const from=source==='log'?'（这是历史日志快照，新加的课程可能不在这里；正在自动从平台拉取，请稍后重开本窗口，或点「从平台拉取」）':(stale?'（清单可能过期，正在自动拉取最新课程）':'');
+    const from=source==='log'?'（这是历史日志快照，新加的课程可能不在这里；点「从平台拉取」获取最新）':(stale?'（清单可能过期，点「从平台拉取」获取最新）':'');
     tip.textContent=`共 ${pickerState.items.length} 门课程${from}。默认不勾选，请手动选择；左侧序号就是刷课执行顺序，可用 ↑↓ 调整。`;
   }else{
     tip.textContent='还没有课程清单。点下方「从平台拉取」会打开浏览器读取你账号下的课程（需要登录/扫码）。';

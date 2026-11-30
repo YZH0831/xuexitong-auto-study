@@ -7,6 +7,7 @@
 
 用法：python tests/test_no_spurious_browser.py
 """
+import time
 import sys
 from pathlib import Path
 
@@ -183,6 +184,56 @@ def t_run_is_serialized():
         "进程登记必须在锁内"
 
 
+def t_open_picker_never_auto_fetches():
+    """点「选择课程」只读缓存：即使缓存过期，也不能自动拉课程开 Edge 学习通。"""
+    calls, out = [], []
+    orig_load, orig_fetch, orig_ext = web_ui.load_courses, web_ui.fetch_courses, web_ui.external_active
+    orig_maybe = getattr(web_ui, "maybe_refresh_courses", None)
+
+    class Req:
+        path = "/api/courses"
+        headers = {"Host": "127.0.0.1"}
+
+        def _check_host(self):
+            return True
+
+        def _json(self, obj, code=200):
+            out.append(obj)
+
+    web_ui.load_courses = lambda: {"ts": 0, "items": [{"name": "测试课"}],
+                                   "source": "log", "need_refresh": True}
+    web_ui.fetch_courses = lambda *a, **k: calls.append(("fetch", a, k))
+    web_ui.external_active = lambda: False
+    if orig_maybe:
+        web_ui.maybe_refresh_courses = lambda *a, **k: calls.append(("maybe", a, k)) or True
+    try:
+        web_ui.Handler.do_GET(Req())
+        time.sleep(0.2)  # 旧实现会在后台线程里拉课程，等它有机会暴露
+    finally:
+        web_ui.load_courses, web_ui.fetch_courses, web_ui.external_active = \
+            orig_load, orig_fetch, orig_ext
+        if orig_maybe:
+            web_ui.maybe_refresh_courses = orig_maybe
+        elif hasattr(web_ui, "maybe_refresh_courses"):
+            del web_ui.maybe_refresh_courses
+    assert out and out[0]["stale"] is True, "过期缓存应标记为过期，提示用户手动拉取"
+    assert out[0]["refreshing"] is False, "打开选择器不应报告后台正在拉取"
+    assert not calls, f"打开选择器触发了自动拉取（会弹出 Edge 学习通）：{calls}"
+
+
+def t_fetch_endpoint_is_explicit_only():
+    """源码层面确认：只有 /api/courses/fetch 能拉取课程。"""
+    src = (ROOT / "tools" / "web_ui.py").read_text(encoding="utf-8")
+    seg = src[src.find('if p == "/api/courses":'):]
+    seg = seg[:seg.find('if p == "/api/reports":')]
+    assert "fetch_courses(" not in seg and "maybe_refresh_courses(" not in seg, \
+        "查看课程列表的接口仍会自动拉课程"
+    assert 'if p == "/api/courses/fetch":' in src, "显式拉取接口不能丢"
+    html = (ROOT / "tools" / "web_ui.html").read_text(encoding="utf-8")
+    assert "正在自动从平台拉取" not in html and "正在自动拉取最新课程" not in html, \
+        "前端仍在提示会自动拉取，与实际行为不符"
+
+
 print("[空地址不启动浏览器 · 回归测试]")
 check("空 url 不启动任何浏览器", t_empty_url_opens_nothing)
 check("纯空白 url 不启动浏览器", t_blank_url_opens_nothing)
@@ -194,6 +245,8 @@ check("连点开窗有 2 秒防抖", t_debounce_blocks_double_launch)
 check("不再调用默认浏览器兜底", t_no_default_browser_fallback)
 check("抢锁失败仅在服务确认在跑时补开窗口", t_main_loser_only_reopens_confirmed_service)
 check("运行任务启动已串行化", t_run_is_serialized)
+check("打开选择课程不会自动拉取课程", t_open_picker_never_auto_fetches)
+check("课程拉取只走显式按钮", t_fetch_endpoint_is_explicit_only)
 
 print("\n" + "=" * 60)
 print(f"结果：{PASS}/{PASS + FAIL} 通过" + (f"，{FAIL} 失败" if FAIL else "，全绿 ✓"))

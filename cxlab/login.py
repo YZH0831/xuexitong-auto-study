@@ -28,10 +28,30 @@ def check_session(session):
 
 
 def ensure_login(session, cfg, log):
-    if session.state_exists() and check_session(session):
-        log.info("复用已保存的登录会话（无需重新登录）")
-        return True
+    """复用已保存登录态；只有明确掉线才重新登录。
+
+    ★ 2026-11-30 修复「登录态明明存了，一开助手又让扫码」：
+      旧实现用 check_session()，任何异常（网络抖动/DNS/超时）都返回 False，
+      被当成「登录态失效」→ 清 cookie + 重新扫码，看起来就像没保存。
+      改用 probe_session() 区分 ok / logged_out / offline / unknown：
+      - offline/unknown 先重试，仍不确定就保留现有登录态继续跑（让真实页面去判定）；
+      - 只有明确 logged_out 才判定失效并走登录流程。
+    """
     if session.state_exists():
+        last = "unknown"
+        for attempt in range(1, 4):
+            last = session.probe_session()
+            if last == "ok":
+                log.info("复用已保存的登录会话（无需重新登录）")
+                return True
+            if last == "logged_out":
+                break
+            log.warning(f"登录态探测为 {last}（第 {attempt}/3 次），可能是网络波动，稍后重试")
+            if attempt < 3:
+                time.sleep(2)
+        else:
+            log.warning("网络异常，暂无法确认登录态；保留已保存的登录态继续运行，不强制扫码")
+            return True
         log.warning("已保存的登录态已失效，需要重新登录")
     return do_login(session, cfg, log)
 

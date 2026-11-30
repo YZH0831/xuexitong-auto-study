@@ -2,6 +2,29 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [1.2.9] - 2026-11-30
+
+修复「登录态明明保存了，一开助手又提示失效、要求重新扫码」。
+
+### 根因
+
+`ensure_login()` 用的是旧 `check_session()`：只要请求首页抛异常（网络抖动、
+DNS/超时），就返回 False，被当成「登录态已失效」→ 清 cookie + 重新扫码。
+用户看到的就是「没保存我的登录状态」。日志 `run_20261130_205313.log` 里
+20:53:14 加载登录态、20:53:19 就判失效，符合这个时序。
+登录态本身其实正常写在 `state/storage_state.json`（20:54:45 重新扫码后已保存）。
+
+### 修复
+
+- `ensure_login()` 改用 `probe_session()` 区分
+  `ok / logged_out / offline / unknown`：
+  - `offline/unknown` 重试 3 次；仍不确定则**保留现有登录态继续跑**，不强制扫码；
+  - 只有明确的 `logged_out` 才判定失效并走登录流程。
+- 新增 `tests/test_login_state_reuse.py`（5 项）：ok 复用、明确掉线重登、
+  断网重试恢复、探测不确定不强制扫码、无登录态直接登录。
+- 除需要真机浏览器的 `test_session_guard.py` 外，其余 23 个测试脚本全绿；
+  新增测试本身 5/5 通过。
+
 ## [1.2.8] - 2026-11-30
 
 修复「点控制台里的『选择课程』按钮、还没勾课就弹出 Edge 里的学习通」。

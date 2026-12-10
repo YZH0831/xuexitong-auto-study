@@ -131,6 +131,20 @@ def font2map(font_data):
     return result
 
 
+def font2cmap(font_data):
+    """读 cmap：{页面实际字符: 字形名}。
+
+    不再假设字形一定叫 uniXXXX——超星若在 cmap 里把随机码位映射到
+    glyph0042 / u20001 之类的名字，靠 glyphOrder 拼名字会大面积失配。
+    """
+    from fontTools.ttLib import TTFont
+    if isinstance(font_data, str) and font_data.startswith(FONT_DATA_PREFIX):
+        font_data = BytesIO(base64.b64decode(font_data[len(FONT_DATA_PREFIX):]))
+    with TTFont(font_data, lazy=False) as font_file:
+        best = font_file.getBestCmap() or {}
+        return {chr(cp): name for cp, name in best.items() if 0 <= cp <= 0x10FFFF}
+
+
 def extract_font_css(html):
     """从页面 HTML 里取出内嵌字体的 base64 数据。"""
     if not html:
@@ -144,9 +158,10 @@ def extract_font_css(html):
 class FontDecoder:
     """加密字体解码器：detect → from_html → decode。"""
 
-    def __init__(self, glyph_map, hash2char):
+    def __init__(self, glyph_map, hash2char, cmap=None):
         self.glyph_map = glyph_map or {}
         self.hash2char = hash2char or {}
+        self.cmap = cmap or {}
 
     @staticmethod
     def detect(html):
@@ -167,29 +182,37 @@ class FontDecoder:
         if not hash2char:
             return None
         try:
-            glyph_map = font2map(FONT_DATA_PREFIX + css_b64)
+            _font = FONT_DATA_PREFIX + css_b64
+            glyph_map = font2map(_font)
+            cmap = font2cmap(_font)
         except Exception as exc:  # noqa: BLE001
             if log is not None:
                 log.warning(f"解析内嵌字体失败: {str(exc)[:80]}")
             return None
         if log is not None:
-            log.info(f"加密字体已解析：{len(glyph_map)} 个字形")
-        return cls(glyph_map, hash2char)
+            log.info(f"加密字体已解析：{len(glyph_map)} 个字形 / cmap {len(cmap)} 项")
+        return cls(glyph_map, hash2char, cmap)
 
-    def decode(self, text):
+    def decode(self, text, log=None):
         """还原被混淆的文本；无法还原的字符原样保留。
 
-        最后再做一次 Unicode NFKC 归一化：把 CJK 部首/兼容字形（如 ⻰→龙、⺠→民）
-        统一成标准汉字，避免"水⻰头"这类残留影响题库匹配。康熙部首表作为补充。
+        优先用 cmap 找字形名（不依赖 uniXXXX 命名），缺失时回退旧拼名法。
+        有未命中的内嵌码位时告警，避免拿半乱码去搜题。
         """
         if not text:
             return text
         out = []
+        missed = 0
+        _cmap_names = set(self.cmap.values()) if self.cmap else set()
         for ch in text:
-            name = f"uni{ord(ch):X}"
+            name = self.cmap.get(ch) or f"uni{ord(ch):X}"
             glyph_hash = self.glyph_map.get(name)
             original = self.hash2char.get(glyph_hash) if glyph_hash else None
             char = _name_to_char(original) if original else None
+            if char is None and name in _cmap_names:
+                missed += 1
             out.append(char if char else ch)
+        if missed and log is not None:
+            log.warning(f"加密字体有 {missed} 个字符未命中参考表，题面可能仍有乱码")
         # 只用显式部首表还原（不用 NFKC：实测它对这类部首无效，还会把全角标点转成半角）
         return "".join(out).translate(KX_RADICALS_TAB).translate(CJK_RADICAL_TAB)

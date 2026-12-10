@@ -97,6 +97,13 @@ def _is_judge(options):
     return all(w in JUDGE_WORDS for w in words if w) and len(words) >= 2
 
 
+def _judge_shape(options):
+    """选项本身确实是判断题形态：对/错语义，或平台 TR/FA 字母。"""
+    return bool(_is_judge(options)) or any(
+        str((o or {}).get("letter") or "").upper() in ("TR", "FA")
+        for o in (options or []))
+
+
 def _visible_text(el):
     try:
         return (el.inner_text() or "").strip().replace("\n", " ")
@@ -177,10 +184,9 @@ def _parse_question(el, log=None):
     except Exception:  # noqa: BLE001
         radios = checks = texts = []
 
-    if "判断" in text and len(options) <= 2:
-        # ★ 防误判：题干含「判断」字样（如"下列判断正确的是"）的 3+ 选项题
-        #   是单选/多选，不是判断题；真判断题选项必然 ≤2，
-        #   选项文本形态的真判断题由下方 _is_judge 兜底。
+    if "判断" in text and len(options) <= 2 and _judge_shape(options):
+        # ★ 题干含「判断」但选项不是对/错（如"判断浓度更高：5%/10%"）
+        #   是二选项单选题，不能定性为 judge。
         qtype = "judge"
     elif "多选" in text or "多项" in text:
         qtype = "multi"
@@ -289,8 +295,8 @@ def _parse_question_legacy(el, log=None):
     opt_cls = " ".join((o["el"].get_attribute("class") or "") for o in options[:3]) if options else ""
     if "num_option_dx" in opt_cls or "多选" in text or "多项" in text:
         qtype = "multi"
-    elif "判断" in text and len(options) <= 2:
-        # ★ 同 _parse_question：防"下列判断正确的是"类单选题被误判成判断题
+    elif "判断" in text and len(options) <= 2 and _judge_shape(options):
+        # ★ 同 _parse_question：必须选项本身也是对/错形态才判 judge
         qtype = "judge"
     elif "单选" in text or "单项" in text:
         qtype = "single"
@@ -441,6 +447,33 @@ def _read_recorded_answer(el):
         return None
 
 
+def _option_is_checked(option):
+    """读选项真实选中态；无法确定返回 None（此时不做任何二次点击）。"""
+    el = (option or {}).get("el")
+    if el is None:
+        return None
+    try:
+        if el.is_checked():
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        inp = el.query_selector('input[type=radio], input[type=checkbox]')
+        if inp is not None:
+            return bool(inp.is_checked())
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        cls = (el.get_attribute("class") or "").lower()
+        if any(k in cls for k in ("checked", "active", "selected")):
+            return True
+        if "checkbox" in cls or "radio" in cls:
+            return False
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 def _click_option(option, log):
     el = option["el"]
     try:
@@ -505,11 +538,16 @@ def fill_answer(q, answer, log):
             if hit is not None and _click_option(hit, log):
                 log.info(f"  判断题作答：{la} → 选中「{hit['text'][:12]}」")
                 return True
-            # ② 位置兜底：源字母是 A/B 而选项为 对/错 时按常规顺序对应（对=第1个）
+            # ② 题库惯例 A=对 / B=错：先按选项正文语义对齐，
+            #    页面把"错"放第 1 项时才不会被位置硬映射带偏。
             if la in ("A", "B") and len(q.options) >= 2:
-                tgt = q.options[0] if la == "A" else q.options[1]
+                ji = 0 if la == "A" else 1
+                tgt = next((o for o in q.options
+                            if judge_index(o.get("text") or "") == ji), None)
+                if tgt is None:
+                    tgt = q.options[0] if la == "A" else q.options[1]
                 if _click_option(tgt, log):
-                    log.info(f"  判断题作答：{la} → 按顺序选中「{tgt['text'][:12]}」")
+                    log.info(f"  判断题作答：{la} → 选中「{tgt['text'][:12]}」")
                     return True
         # ③ 归一化"对/错"再匹配
         idx = judge_index(answer)
@@ -607,37 +645,59 @@ def fill_answer(q, answer, log):
     if ok and q.type == "multi":
         log.info(f"  多选题已选 {len(targets)} 项：{''.join(o.get('letter') or '?' for o in targets)}")
 
-    # 选后自检：读平台隐藏域，漏选补选、多选取消，最终必须完全相等。
+    # 选后自检：先等前端回调落库，再读隐藏域。补选/取消前必须确认真实
+    # checked 状态——对已选 checkbox 再 click 等于取消，绝不能盲点。
     want = set(letters) if letters else {o.get("letter") for o in targets if o.get("letter")}
     check_set = q.type == "multi" or bool(
         want and all(len(x) == 1 and x.isalpha() for x in want))
     if ok and check_set:
+        _wait(q.element, 150)
         recorded = _read_recorded_answer(q.element)
         if recorded is not None and want:
-            got = set(re.findall(r"[A-Za-z]", str(recorded).upper()))
-            missing = {c for c in want - got if c.isalpha()}
-            extra = {c for c in got - want if c.isalpha()}
-            if missing:
-                log.warning(f"  ⚠ 平台仅记录 {''.join(sorted(got)) or '空'}，缺少 "
-                            f"{''.join(sorted(missing))} → 自动补选")
-                for letter in sorted(missing):
-                    t = next((o for o in q.options if o.get("letter") == letter), None)
-                    if t is not None and _click_option(t, log):
-                        log.info(f"     已补选 {letter}")
-            if extra:
-                log.warning(f"  ⚠ 平台多记录了 {''.join(sorted(extra))} → 自动取消")
-                for letter in sorted(extra):
-                    t = next((o for o in q.options if o.get("letter") == letter), None)
-                    if t is not None and _click_option(t, log):
-                        log.info(f"     已取消 {letter}")
-            final = _read_recorded_answer(q.element)
-            final_got = set(re.findall(r"[A-Za-z]", str(final or "").upper()))
-            if final_got != want:
-                log.warning(f"  ⚠ 平台记录 {''.join(sorted(final_got)) or '空'} 与目标 "
-                            f"{''.join(sorted(want))} 不一致，本题按未作答处理")
-                ok = False
+            _rec = str(recorded).strip()
+            _dom = {o.get("letter") for o in q.options
+                    if _option_is_checked(o) is True}
+            if not _rec and _dom == want:
+                # 隐藏域尚未写入/模板变了，但页面选中态完全正确 → 不折腾
+                log.info("  隐藏域为空但页面选中态与目标一致，按页面状态判定通过")
+            elif not re.fullmatch(r"[A-Ha-h,;\s]*", _rec):
+                # "true"/数字/选项 ID 等格式，字母切分必然误判 → 不信它
+                log.warning(f"  平台隐藏域非字母格式（{_rec[:20]!r}），跳过字母比对")
             else:
-                log.info(f"  选后核对通过：{''.join(sorted(final_got))}")
+                got = set(re.findall(r"[A-Za-z]", _rec.upper()))
+                missing = {c for c in want - got if c.isalpha()}
+                extra = {c for c in got - want if c.isalpha()}
+                if missing:
+                    log.warning(f"  ⚠ 平台仅记录 {''.join(sorted(got)) or '空'}，缺少 "
+                                f"{''.join(sorted(missing))} → 自动补选")
+                    for letter in sorted(missing):
+                        t = next((o for o in q.options if o.get("letter") == letter), None)
+                        # 只在"确认未选中"时补点；None（未知）绝不盲点
+                        if t is None or _option_is_checked(t) is not False:
+                            continue
+                        if _click_option(t, log):
+                            log.info(f"     已补选 {letter}")
+                if extra:
+                    log.warning(f"  ⚠ 平台多记录了 {''.join(sorted(extra))} → 自动取消")
+                    for letter in sorted(extra):
+                        t = next((o for o in q.options if o.get("letter") == letter), None)
+                        # 只在"确认已选中"时取消
+                        if t is None or _option_is_checked(t) is not True:
+                            continue
+                        if _click_option(t, log):
+                            log.info(f"     已取消 {letter}")
+                _wait(q.element, 150)
+                final = _read_recorded_answer(q.element)
+                final_got = set(re.findall(r"[A-Za-z]", str(final or "").upper()))
+                if final_got != want and _dom == want:
+                    # 隐藏域写入滞后，页面选中态才是真实状态
+                    log.info("  选后核对：页面选中态正确，隐藏域滞后不判失败")
+                elif final_got != want:
+                    log.warning(f"  ⚠ 平台记录 {''.join(sorted(final_got)) or '空'} 与目标 "
+                                f"{''.join(sorted(want))} 不一致，本题按未作答处理")
+                    ok = False
+                else:
+                    log.info(f"  选后核对通过：{''.join(sorted(final_got))}")
     return ok
 
 
@@ -809,11 +869,19 @@ def _verify_feedback_value(v, q):
     if not t or len(t) >= 100:
         return None
     if q.options:
+        # 结果页常写 "正确答案：AB"，先剥前缀再判断
+        t = re.sub(r"^(正确答案|参考答案|答案)\s*[:：是为]?\s*", "", t).strip()
         la = t.upper()
         if len(t) == 1 and "A" <= la <= "H":
             idx = ord(la) - 65
             if 0 <= idx < len(q.options):
                 return la
+        # 多选反馈："AB" / "A、B" / "A, C"；须全部落在本选项数内
+        if re.fullmatch(r"[A-Ha-h][A-Ha-h,，、;；\s]*", t):
+            _ls = list(dict.fromkeys(c.upper() for c in t if c.upper() in "ABCDEFGH"))
+            if (1 <= len(_ls) <= len(q.options)
+                    and all(ord(c) - 65 < len(q.options) for c in _ls)):
+                return "".join(sorted(_ls))
         if la in ("TR", "FA"):
             for o in q.options:
                 if (o.get("letter") or "").upper() == la:
@@ -855,9 +923,9 @@ def read_result(page, questions, bank, log):
     # 回读正确答案沉淀题库：只认明确的正确标记 class token，
     # 排除 incorrect / wrong / copyright / bright 等子串误命中；
     # 且只有真正读到分数才沉淀，避免在答题页污染题库。
-    recorded = 0
-    if score is not None:
-        for q in questions:
+    def _collect(qs):
+        n = 0
+        for q in qs:
             if not q.options:
                 continue
             try:
@@ -881,7 +949,22 @@ def read_result(page, questions, bank, log):
                     values.append(got)
             if values:
                 bank.record(q.stem, "|".join(values[:6]), q.type)
-                recorded += 1
+                n += 1
+        return n
+
+    recorded = 0
+    if score is not None:
+        recorded = _collect(questions)
+        if recorded == 0:
+            # 交卷后 iframe 重载/跳转 → 旧 q.element 是 Detached ElementHandle，
+            # 上面的查询会全部抛异常被吞。重抓结果页题目再读一次。
+            try:
+                fresh = extract_questions(page, log)
+            except Exception:  # noqa: BLE001
+                fresh = []
+            if fresh:
+                log.info(f"  结果页重抓到 {len(fresh)} 题，重新回读正确答案")
+                recorded = _collect(fresh)
     if recorded:
         log.info(f"  已从结果页沉淀 {recorded} 道题到题库（已逐条校验归属）")
     return score
@@ -934,12 +1017,12 @@ def decode_font_texts(page, questions, cfg, log):
             return False
         changed = 0
         for q in questions:
-            new_stem = decoder.decode(q.stem)
+            new_stem = decoder.decode(q.stem, log)
             if new_stem and new_stem != q.stem:
                 changed += 1
                 q.stem = new_stem
             for o in q.options or []:
-                o["text"] = decoder.decode(o.get("text") or "")
+                o["text"] = decoder.decode(o.get("text") or "", log)
         log.info(f"  已通过加密字体映射还原题面（{changed}/{len(questions)} 道题文本已还原）")
         return True
     except Exception as exc:  # noqa: BLE001

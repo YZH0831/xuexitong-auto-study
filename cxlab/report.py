@@ -27,10 +27,30 @@ class Report:
         self.rows = []
         self.start = datetime.now()
         self.current_course = ""
+        # 进行中快照：进程被强制终止（休眠/关机/被杀，退出码 1073807364 那种）时
+        # finally 不会执行，没有它就一点汇总统计都留不下。
+        self.progress_path = self.output_dir / "完成报告_进行中.json"
 
     def set_course(self, name):
         """多课程模式下给分组加课程前缀。"""
         self.current_course = name or ""
+
+    def _snapshot(self):
+        """把当前进度落盘；失败不影响主流程。"""
+        try:
+            self.progress_path.write_text(
+                json.dumps({
+                    "course": self.course_name,
+                    "start": self.start.strftime("%Y-%m-%d %H:%M:%S"),
+                    "updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "in_progress": True,
+                    "counts": self.counts(),
+                    "rows": self.rows,
+                }, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     def add(self, group, title, status, note=""):
         if self.current_course:
@@ -43,6 +63,7 @@ class Report:
             "note": note,
             "time": datetime.now().strftime("%H:%M:%S"),
         })
+        self._snapshot()
 
     def counts(self):
         c = {"done": 0, "failed": 0, "manual": 0, "skipped": 0}
@@ -105,4 +126,9 @@ class Report:
         )
         self.log.info(f"完成报告: {md_path.resolve()}")
         self.log.info(f"汇总统计: 已完成 {c['done']} / 失败 {c['failed']} / 需人工 {c['manual']} / 跳过 {c['skipped']}")
+        # 正常写完正式报告后，进行中快照就没有意义了（留着会让人误以为本轮没跑完）
+        try:
+            self.progress_path.unlink()
+        except Exception:  # noqa: BLE001
+            pass
         return md_path, json_path

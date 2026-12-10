@@ -28,7 +28,8 @@ _PUNCT = "，。？！、；：“”‘’（）()[]【】.,?!/-—_·\\"
 RANK = {"quiz_result": 5, "llm_verified": 4, "tiku": 4, "cross_checked": 3,
         "llm": 2, "online_conflict": 1, "online": 0}
 TRUSTED = ("quiz_result", "llm_verified", "tiku", "cross_checked")
-_NEG_WORDS = ("不", "无", "未", "禁止", "不得", "不能", "错误", "非")
+_NEG_WORDS = ("不", "无", "未", "禁止", "不得", "不能", "错误", "非",
+              "严禁", "勿", "切忌", "没", "除了")
 
 
 def _norm(text):

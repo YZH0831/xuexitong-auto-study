@@ -205,12 +205,79 @@ def target_config():
     return Path(os.environ.get("KEYGUI_CONFIG") or CONFIG)
 
 
+# ============================ DPAPI 密钥加密 ============================
+def _secret_mod():
+    """导入 cxlab.secret（tools/ 与 cxlab/ 同级，需先把项目根加入 sys.path）。"""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from cxlab import secret
+    return secret
+
+
+def _protect(key):
+    """明文 Key -> DPAPI 密文（已加密/为空则原样返回）。加密失败则退回明文。"""
+    key = (key or "").strip()
+    if not key:
+        return ""
+    try:
+        mod = _secret_mod()
+        if mod.is_encrypted(key):
+            return key
+        return mod.encrypt(key)
+    except Exception:  # noqa: BLE001
+        return key
+
+
+def _unprotect(value):
+    """DPAPI 密文 -> 明文；明文原样返回；解密失败返回空串（避免把密文当 Key 发出去）。"""
+    value = (value or "").strip()
+    if not value:
+        return ""
+    try:
+        mod = _secret_mod()
+        if not mod.is_encrypted(value):
+            return value
+        return mod.resolve(value)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _scrub_backup(text):
+    """备份文件里不留明文 Key。
+
+    备份是给「配置写坏了」兜底的，不需要带着密钥；而 config.yaml.bak 被密钥扫描器
+    刻意跳过（tools/check_secrets.py 的 SKIP_FILES），明文落在这里没人会发现。
+    实测踩坑（2026-12-10）：明文 Key 做加密迁移时，旧明文正好被备份进了 .bak，
+    主文件已是密文、扫描器也报通过，明文却一直躺在旁边。
+    """
+    try:
+        cur = (parse_llm(text).get("api_key") or "").strip()
+    except Exception:  # noqa: BLE001
+        return text
+    if not cur:
+        return text
+    try:
+        encrypted = _secret_mod().is_encrypted(cur)
+    except Exception:  # noqa: BLE001
+        encrypted = False
+    if encrypted:
+        return text
+    try:
+        return patch_config_text(text, {"api_key": ""})[0]
+    except Exception:  # noqa: BLE001
+        return text
+
+
 def save_config(updates, config_path=None):
     path = Path(config_path or target_config())
     text = path.read_text(encoding="utf-8")
+    updates = dict(updates)
+    if "api_key" in updates:
+        # 落盘前加密：config.yaml 里只留 dpapi:<base64>，不再是明文
+        updates["api_key"] = _protect(updates["api_key"])
     new_text, added = patch_config_text(text, updates)
     backup = path.with_name(path.name + ".bak")
-    backup.write_text(text, encoding="utf-8")
+    backup.write_text(_scrub_backup(text), encoding="utf-8")
     path.write_text(new_text, encoding="utf-8")
     return backup, added
 
@@ -219,7 +286,11 @@ def load_llm():
     path = target_config()
     if not path.exists():
         raise RuntimeError(f"找不到配置文件：{path}")
-    return parse_llm(path.read_text(encoding="utf-8"))
+    cur = parse_llm(path.read_text(encoding="utf-8"))
+    if cur.get("api_key"):
+        # 读出来一律还原成明文，界面显示/测试连接/查余额都拿明文用
+        cur["api_key"] = _unprotect(cur["api_key"])
+    return cur
 
 
 # ============================ 连通性测试 ============================

@@ -42,7 +42,43 @@ SUBMIT_SELECTORS = [
 ]
 
 
-def run_homework(session, cfg, log, popup, report):
+def _open_work_list_by_url(session, course, log):
+    """按课程参数直接打作业列表页（找不到作业 tab 时的兜底）。
+
+    实测「军事理论」课程主页没有可见的「作业」tab，但作业列表接口本身是通的；
+    旧逻辑只会报「未找到作业 tab」转人工，其实浏览器打开列表页就能确认有没有作业。
+    """
+    if not course or not (course.course_id and course.clazzid and course.cpi):
+        return None
+    page = session.page
+    urls = [
+        (f"https://mooc1.chaoxing.com/mooc2/work/list?courseId={course.course_id}"
+         f"&classId={course.clazzid}&cpi={course.cpi}&ut=s"),
+        (f"https://mooc1.chaoxing.com/work/list?courseId={course.course_id}"
+         f"&classId={course.clazzid}&cpi={course.cpi}&ut=s"),
+    ]
+    for url in urls:
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(2500)
+        except Exception as exc:  # noqa: BLE001
+            log.debug(f"  打开作业列表页失败: {str(exc)[:80]}")
+            continue
+        cur = (page.url or "").lower()
+        if "/work/" not in cur and "/work" not in cur:
+            continue
+        try:
+            text = page.evaluate(
+                "() => document.body ? document.body.innerText.slice(0, 4000) : ''") or ""
+        except Exception:  # noqa: BLE001
+            text = ""
+        if "作业" in text:
+            log.info(f"  已直接打开作业列表页: {page.url[:100]}")
+            return page
+    return None
+
+
+def run_homework(session, cfg, log, popup, report, course=None):
     page = session.page
     if cfg.homework.mode == "manual":
         log.info("作业处理模式=manual：仅列出未提交作业，由人工完成")
@@ -59,12 +95,31 @@ def run_homework(session, cfg, log, popup, report):
 
     opened = False
     for frame in frames:
+        # 同一选择器可能命中多个节点（隐藏的导航、面包屑都会带「作业」），
+        # query_selector 只返回第一个；第一个恰好隐藏就会整套选择器全部落空。
+        candidates = []
         for sel in HOMEWORK_TAB_SELECTORS:
             try:
-                el = frame.query_selector(sel)
-                if el is None or not el.is_visible():
+                for el in frame.query_selector_all(sel):
+                    if el not in candidates:
+                        candidates.append(el)
+            except Exception:  # noqa: BLE001
+                continue
+        for el in candidates:
+            try:
+                if not el.is_visible():
                     continue
-                target, _ = session.click_capture(frame, el, wait_s=10)
+                try:
+                    el.scroll_into_view_if_needed(timeout=3000)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    if frame is not page.main_frame:
+                        frame.frame_element().scroll_into_view_if_needed(timeout=2000)
+                except Exception:  # noqa: BLE001
+                    pass
+                # 元素在 iframe 里也要以它所属页面为鼠标坐标基准（Frame 没有 mouse）
+                target, _ = session.click_capture(getattr(frame, "page", page), el, wait_s=10)
                 page = target
                 page.wait_for_timeout(2500)
                 # 点击后若确实进入作业页，或页面出现作业条目，才算找到
@@ -79,33 +134,42 @@ def run_homework(session, cfg, log, popup, report):
                 if hit:
                     opened = True
                     break
-                log.debug(f"  作业候选「{sel}」点击后未进入作业页：{page.url}")
+                log.debug(f"  作业候选「{el}」点击后未进入作业页：{page.url}")
             except Exception:  # noqa: BLE001
                 continue
         if opened:
             break
+    if not opened:
+        page = _open_work_list_by_url(session, course, log)
+        opened = page is not None
     if not opened:
         report.add("作业", "作业入口", "manual", "未找到作业 tab，请手动在课程中查看作业")
         log.warning("未找到课程「作业」入口（已检查所有框架；该课程可能未布置作业）")
         return
 
     items = []
+    try:
+        from .course import all_frames
+        item_frames = all_frames(page)
+    except Exception:  # noqa: BLE001
+        item_frames = [page]
     for sel in HOMEWORK_ITEM_SELECTORS:
-        try:
-            found = page.query_selector_all(sel)
-        except Exception:  # noqa: BLE001
-            continue
-        for el in found:
+        for frame in item_frames:
             try:
-                if not el.is_visible():
-                    continue
-                text = (el.inner_text() or "").strip().replace("\n", " ")
-                if not text or len(text) > 120:
-                    continue
-                if any(k in text for k in ("未提交", "未完成", "待提交", "进行中")):
-                    items.append(el)
+                found = frame.query_selector_all(sel)
             except Exception:  # noqa: BLE001
                 continue
+            for el in found:
+                try:
+                    if not el.is_visible() or any(el is e for _, e in items):
+                        continue
+                    text = (el.inner_text() or "").strip().replace("\n", " ")
+                    if not text or len(text) > 120:
+                        continue
+                    if any(k in text for k in ("未提交", "未完成", "待提交", "进行中")):
+                        items.append((frame, el))
+                except Exception:  # noqa: BLE001
+                    continue
         if items:
             break
 
@@ -114,13 +178,13 @@ def run_homework(session, cfg, log, popup, report):
         report.add("作业", "全部作业", "skipped", "未发现未提交作业")
         return
 
-    for el in items:
+    for frame, el in items:
         try:
             title = (el.inner_text() or "").strip().replace("\n", " ")[:60]
         except Exception:  # noqa: BLE001
             title = "作业"
         popup.tick(page)
-        target, is_new = session.click_capture(page, el, wait_s=10)
+        target, is_new = session.click_capture(getattr(frame, "page", page), el, wait_s=10)
         target.wait_for_timeout(3000)
         popup.tick(target)
 

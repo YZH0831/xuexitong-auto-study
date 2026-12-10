@@ -6,7 +6,7 @@
 - 强制"只输出 JSON"，解析失败重试一次；
 - 答案会做**类型校验**（字母必须在选项范围内；判断题必须是对/错）；
 - 有单次运行调用上限，避免异常情况下刷爆额度；
-- Key 优先取配置，其次读环境变量（DEEPSEEK_API_KEY / OPENAI_API_KEY）。
+- Key 优先取配置，其次读环境变量（DEEPSEEK_API_KEY / MOONSHOT_API_KEY / OPENAI_API_KEY）。
 """
 import json
 import os
@@ -55,8 +55,20 @@ class LLMAnswer:
         self.log = log
         self.enabled = bool(c.get("enabled"))
         self.base_url = str(c.get("base_url") or "https://api.deepseek.com/v1").rstrip("/")
-        self.api_key = str(c.get("api_key") or os.environ.get("DEEPSEEK_API_KEY")
-                           or os.environ.get("OPENAI_API_KEY") or "")
+        # Key 可能是明文，也可能是 DPAPI 密文（config.yaml 里写 dpapi:<base64>）
+        raw_key = (c.get("api_key") or os.environ.get("DEEPSEEK_API_KEY")
+                   or os.environ.get("MOONSHOT_API_KEY")
+                   or os.environ.get("OPENAI_API_KEY") or "")
+        self._key_encrypted = False
+        try:
+            from .secret import resolve as _resolve_key
+            self.api_key = _resolve_key(raw_key)
+            self._key_encrypted = bool(raw_key) and not self.api_key
+        except Exception:  # noqa: BLE001
+            self.api_key = str(raw_key)
+        if self._key_encrypted:
+            self.log.warning("  api_key 是 DPAPI 密文但解密失败（换了 Windows 账户或机器？）"
+                             "→ 请重新运行 SetDeepSeekKey.bat")
         self.model = str(c.get("model") or "deepseek-flash")
         self.timeout = float(c.get("timeout_s") or 30)
         self.max_calls = int(c.get("max_calls") or 200)
@@ -79,6 +91,8 @@ class LLMAnswer:
         if not self.enabled:
             return False, "未启用（config.yaml 的 quiz.llm.enabled 设为 true 后生效）"
         if not self.api_key:
+            if self._key_encrypted:
+                return False, "api_key 是 DPAPI 密文但解密失败（换了 Windows 账户或机器？）"
             return False, "缺少 api_key（config.yaml 的 quiz.llm.api_key，或环境变量 DEEPSEEK_API_KEY）"
         if self.fatal:
             return False, f"已熔断，本轮不再调用：{self.fatal}"

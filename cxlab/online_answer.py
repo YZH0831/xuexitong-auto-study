@@ -14,6 +14,10 @@ import urllib.parse
 
 from . import reasoning
 
+# 与浏览器会话保持一致的 UA（HTTP 直取时用，避免被判为爬虫）
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
 ENGINES = {
     "bing": "https://cn.bing.com/search?q={q}",
     "baidu": "https://www.baidu.com/s?wd={q}",
@@ -64,7 +68,15 @@ AI_ANSWER_PATTERNS = [
 # 源页面里的选项串："A 九一八事变 B 卢沟桥事变 C 八一三事变 D 华北事变"
 # 注意：必须排除英文单词内部的字母（www.zybang.com 里的 b/a/g 曾被当成选项字母），
 # 并要求字母后不是英文字母。
-SRC_OPTION_RE = re.compile(r"(?<![A-Za-z])([A-Ha-h])(?![A-Za-z])\s*[\.、．:：)）]?\s*([^A-Ha-h\n]{1,40})")
+# 选项字母必须独立成词（排除 "维生素A"、"NaOH" 里的字母），分隔符可选，
+# 正文允许含 A-H（pH / H2O / NaOH / CO2），靠"下一个独立选项字母"或换行收尾。
+_SRC_OPT_LB = r"(?<![A-Za-z0-9\u4e00-\u9fff])"
+SRC_OPTION_RE = re.compile(
+    _SRC_OPT_LB + r"([A-Ha-h])(?![A-Za-z])"
+    r"\s*([\.、．:：)）]\s*)?"
+    r"(.{1,50}?)"
+    r"(?=(?:\s+" + _SRC_OPT_LB + r"[A-Ha-h](?![A-Za-z])(?:[\.、．:：)）]|\s))|\n|$)"
+)
 # 源页选项文本后面常粘着"本题答案/解析/扫码关注"等噪声，先截断再对齐
 _SRC_OPT_TAIL_RE = re.compile(
     r"(?:本题|答案|解析|正确|参考|扫码|关注|来源|编辑|下一页|【|（|\(|https?://|www\.|\.com)")
@@ -90,7 +102,7 @@ def _source_option_map(text, pos, window=650):
     pairs = {}
     for m in SRC_OPTION_RE.finditer(seg):
         letter = m.group(1).upper()
-        txt = m.group(2).strip(" 。;；,，")
+        txt = m.group(3).strip(" 。;；,，")
         txt = _SRC_OPT_TAIL_RE.split(txt)[0].strip(" 。;；,，、")
         if 1 <= len(txt) <= 38 and letter not in pairs:
             pairs[letter] = txt
@@ -422,14 +434,32 @@ class OnlineAnswer:
         self.count = 0
         self.hits = 0
         self._last = 0.0
+        # ---- 后台搜题：默认先用 HTTP 直取（不开窗口、不抢焦点）----
+        self.background = bool(oc.get("background_fetch", True))
+        self.win_w = int(oc.get("search_window_width", 460) or 460)
+        self.win_h = int(oc.get("search_window_height", 360) or 360)
+        # 额度紧张时退化为单源搜索的保留阈值（默认 8 次 ≈ 2 道双源题）
+        self.reserve = int(oc.get("quota_reserve", 8) or 0)
+        self._win_ctx = None        # 独立小窗上下文（懒创建）
+        self._win_parent = None     # 主上下文，仅用于取 browser 对象
+        self._last_engine = ""      # 最近一次成功取回正文实际用的引擎
 
     # ---------------- 限额检查 ----------------
     def can_search(self):
         if not self.enabled:
             return False, "联网搜题未启用"
         if self.max_searches and self.count >= self.max_searches:
-            return False, f"已达单次运行搜索上限（{self.max_searches} 次）"
+            # 额度为 0 时"降级为单源"也无从生效（单源同样要额度），把这层意思写进原因，
+            # 免得日志只写"已达上限"、看起来像是降级逻辑没被触发。
+            return False, (f"已达单次运行搜索上限（{self.count}/{self.max_searches} 次），"
+                           f"额度已耗尽 → 降级为单源也无法再搜")
         return True, ""
+
+    def remaining(self):
+        """剩余搜索额度；不设上限时返回 None。"""
+        if not self.max_searches:
+            return None
+        return max(0, self.max_searches - self.count)
 
     def _throttle(self):
         if self.min_interval <= 0:
@@ -479,7 +509,13 @@ class OnlineAnswer:
         return alive or order
 
     def _fetch_text(self, context, query, engine=None):
-        """打开搜索引擎取回页面文本；被限流/验证码时自动降级到下一个引擎。"""
+        """打开搜索引擎取回页面文本；被限流/验证码时自动降级到下一个引擎。
+
+        优先走 HTTP 直取（不开任何窗口、不抢焦点）——视频页正在播放时，
+        在主窗口开新标签会让页面转入后台，平台可能暂停计时。
+        HTTP 取不到有效内容才退回「独立小窗」。
+        """
+        self._win_parent = context    # 供退路开独立小窗时取 browser 对象
         for eng in self._engine_chain(engine):
             # 引擎回退与简化查询同样消耗额度，不能只在 search() 入口检查一次。
             ok, why = self.can_search()
@@ -489,27 +525,124 @@ class OnlineAnswer:
             self._throttle()
             url = ENGINES.get(eng, ENGINES["bing"]).format(q=urllib.parse.quote(query))
             text = ""
-            try:
-                tab = context.new_page()
+            how = ""
+            if self.background:
                 try:
-                    tab.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
-                    tab.wait_for_timeout(random.randint(1500, 3200))
-                    text = tab.evaluate("() => (document.body ? document.body.innerText : '')") or ""
-                finally:
-                    try:
-                        tab.close()
-                    except Exception:  # noqa: BLE001
-                        pass
-            except Exception as exc:  # noqa: BLE001
-                self.log.warning(f"联网搜题失败（{eng}）: {str(exc)[:80]}")
+                    text = self._http_fetch(context, url)
+                    how = "HTTP"
+                except Exception as exc:  # noqa: BLE001
+                    self.log.debug(f"  HTTP 搜题失败（{eng}）: {str(exc)[:80]} → 改用小窗")
+            if not text or self._looks_blocked(text):
+                try:
+                    text = self._window_fetch(url)
+                    how = "小窗"
+                except Exception as exc:  # noqa: BLE001
+                    self.log.warning(f"联网搜题失败（{eng}）: {str(exc)[:80]}")
             self.count += 1
             self._last = time.time()
             if text and not self._looks_blocked(text):
+                # 记下「实际用了哪个引擎」：第二源回退到与第一源相同的引擎时，
+                # 双源核对就变成自己跟自己比，必须让上层知道。
+                self._last_engine = eng
+                self.log.info(f"  取回正文（{eng}/{how}，{len(text)} 字）")
                 return text
             # 被限流：冷却 10 分钟后换下一个引擎
             self._blocked[eng] = time.time() + 600
             self.log.warning(f"  {eng} 返回验证码/空页（疑似被限流）→ 冷却 10 分钟，改用其它引擎")
         return ""
+
+    # ---------------- 后台取页：HTTP 直取（零窗口、零抢焦点） ----------------
+    def _http_fetch(self, context, url):
+        """用 urllib 直接取 HTML，不开页面、不抢焦点。
+
+        刻意不用 context.request：那会带上学习通登录态的 cookie 发给搜索引擎，
+        既没必要，又把「你在学习通有账号」这件事泄露给第三方。urllib 是干净请求。
+        """
+        import urllib.request
+        req = urllib.request.Request(url, headers={
+            "User-Agent": UA,
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Accept": "text/html,application/xhtml+xml",
+        })
+        with urllib.request.urlopen(req, timeout=max(5, self.timeout_ms / 1000)) as resp:
+            if resp.status >= 400:
+                return ""
+            raw = resp.read()
+        charset = "utf-8"
+        try:
+            charset = resp.headers.get_content_charset() or "utf-8"
+        except Exception:  # noqa: BLE001
+            pass
+        text = self._html_to_text(raw.decode(charset, "replace"))
+        if not text:
+            # 实测偶发：搜索引擎偶尔返回 200 但正文为空（限流/中转页），下一次又恢复。
+            # 记下状态码与字节数，排查「为什么这次走了小窗」时有据可查。
+            self.log.debug(f"  HTTP 直取无正文：status={getattr(resp, 'status', '?')} "
+                           f"bytes={len(raw)} → 改用小窗")
+        return text
+
+    @staticmethod
+    def _html_to_text(raw):
+        """HTML -> 纯文本（HTTP 取回的是原始 HTML，没有 DOM 可取 innerText）。"""
+        import html as _html
+        s = re.sub(r"(?is)<(script|style|noscript)\b.*?</\1>", " ", raw or "")
+        s = re.sub(r"(?s)<!--.*?-->", " ", s)
+        s = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</li>|</tr>|</h[1-6]>", "\n", s)
+        s = re.sub(r"(?s)<[^>]+>", " ", s)
+        s = _html.unescape(s)
+        s = re.sub(r"[ \t\r\f\v\u00a0]+", " ", s)
+        s = re.sub(r"\n\s*\n+", "\n", s)
+        return s.strip()
+
+    # ---------------- 退路：独立小窗（不占用主窗口、不打断视频） ----------------
+    def _search_ctx(self, context):
+        """独立的小窗上下文：与主学习页分开，避免把视频页挤到后台。"""
+        if self._win_ctx is None:
+            browser = getattr(context, "browser", None)
+            if browser is None:
+                raise RuntimeError("拿不到 browser 对象，无法开独立小窗")
+            self._win_ctx = browser.new_context(
+                user_agent=UA, locale="zh-CN", timezone_id="Asia/Shanghai",
+                viewport={"width": self.win_w, "height": self.win_h},
+            )
+        return self._win_ctx
+
+    def _window_fetch(self, url):
+        """在独立小窗里打开搜索页取正文；尽量缩小并最小化，不挡主窗口。"""
+        ctx = self._search_ctx(self._win_parent)
+        page = ctx.new_page()
+        try:
+            self._shrink_window(page)
+            page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
+            page.wait_for_timeout(random.randint(1500, 3200))
+            return page.evaluate("() => (document.body ? document.body.innerText : '')") or ""
+        finally:
+            try:
+                page.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _shrink_window(self, page):
+        """把小窗缩到角落并最小化（CDP）；失败不影响取页，只是不那么"后台"。"""
+        try:
+            cdp = page.context.new_cdp_session(page)
+            win = cdp.send("Browser.getWindowForTarget")
+            cdp.send("Browser.setWindowBounds", {
+                "windowId": win["windowId"],
+                "bounds": {"width": self.win_w, "height": self.win_h,
+                           "left": 40, "top": 40, "windowState": "minimized"},
+            })
+        except Exception:  # noqa: BLE001
+            pass
+
+    def close(self):
+        """收尾：关掉独立小窗上下文（主学习页不受影响）。"""
+        if self._win_ctx is not None:
+            try:
+                self._win_ctx.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._win_ctx = None
 
     def search_cross(self, context, stem, options, qtype=""):
         """双源核对：通用搜索 + 作业帮交叉验证。
@@ -546,6 +679,28 @@ class OnlineAnswer:
                 self.log.info(f"  源① 简化查询命中：{a1b}")
         self.log.info(f"  源① 通用搜索({self.engine})[{self.count}] {stem[:22]}… → {a1 or '未找到'}")
 
+        # ---- 额度感知降级 ----
+        # 双源核对一道题最多要 4 次搜索（两源 × 主查询+兜底）。额度紧张时再跑第二源
+        # 会把后面章节的题全部饿死，所以剩余不足时退化为单源，保住"还能答几题"。
+        rem = self.remaining()
+        if rem is not None and rem < self.reserve:
+            if rem > 0:
+                self.log.warning(f"  搜索额度紧张（剩 {rem} 次 < 保留 {self.reserve}）"
+                                 f"→ 本题只做单源，把额度留给后面的题")
+            else:
+                # 额度为 0 时源①其实没取到内容：这不是"降级后没找到"，别再报成降级
+                self.log.warning("  搜索额度已耗尽 → 本题无法联网（降级为单源同样需要额度）")
+            if a1:
+                res.update(answer=a1, source="online", agree=False,
+                           note=f"额度紧张，仅单源结果（{a1}），未做双源核对")
+                self.hits += 1
+            elif rem > 0:
+                self.log.info("  单源也未找到答案 → 转人工作答")
+            return res
+
+        # 记下源①实际用的引擎，稍后判断源②是否回退到了同一个（那样核对就是循环的）
+        self._src1_engine = getattr(self, "_last_engine", "") or self.engine
+
         text2 = self._fetch_text(context, f"作业帮 {base}", engine=self.zyb_engine)
         a2 = self._extract(text2, options, qtype, stem)
         pos2 = getattr(self, "_last_pos", -1)
@@ -562,13 +717,26 @@ class OnlineAnswer:
         # 作业帮来源判定：只认域名，不能只靠页面里出现"作业帮"三个字
         # （实测踩坑：题库站友情链接里带"作业帮"就被误判为作业帮内容，冲突时会错误采信）
         zyb_hit = any(m in (text2 or "") for m in ("zybang.com", "zuoyebang.com"))
-        self.log.info(f"  源② 作业帮({self.zyb_engine})[{self.count}] {stem[:22]}… → {a2 or '未找到'}"
-                      + ("（命中作业帮站点内容）" if zyb_hit else "（页面未见作业帮站点内容）"))
+        # ★ 循环核对检测：第二源被限流后回退到了和第一源**同一个引擎**，
+        #   这时"双源一致"其实是同一个搜索引擎自己跟自己比，不能当真。
+        eng1 = getattr(self, "_src1_engine", "") or self.engine
+        eng2 = getattr(self, "_last_engine", "") or self.zyb_engine
+        circular = bool(eng1 and eng2 and eng1 == eng2)
+        self.log.info(f"  源② 作业帮({eng2})[{self.count}] {stem[:22]}… → {a2 or '未找到'}"
+                      + ("（命中作业帮站点内容）" if zyb_hit else "（页面未见作业帮站点内容）")
+                      + ("　⚠ 与源①同引擎，核对无效" if circular else ""))
         ev1 = evidence_snippet(text1, a1, pos=pos1)
         ev2 = evidence_snippet(text2, a2, pos=pos2)
-        res.update(a1=a1, a2=a2, ev1=ev1, ev2=ev2, zyb_hit=zyb_hit)
+        res.update(a1=a1, a2=a2, ev1=ev1, ev2=ev2, zyb_hit=zyb_hit, circular=circular)
 
-        if a1 and a2 and same_answer(a1, a2, options):
+        if circular and a1 and a2 and same_answer(a1, a2, options):
+            # 两个源其实同源：只能算单源证据，不给"双源一致"的置信度
+            res.update(answer=a1, source="online", agree=False,
+                       note=f"两源实际同为 {eng1}（第二源回退所致），一致性不构成独立验证"
+                            f"→ 按单源处理：{a1}")
+            self.hits += 1
+            self.log.warning(f"  ⚠ 两源同为 {eng1}，不构成独立验证 → 按单源采信 {a1}")
+        elif a1 and a2 and same_answer(a1, a2, options):
             res.update(answer=a1, source="cross_checked", agree=True,
                        note=f"双源一致（通用={a1}｜作业帮={a2}）→ 判定有效")
             self.hits += 1

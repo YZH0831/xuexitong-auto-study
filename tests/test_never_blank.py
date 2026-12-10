@@ -148,6 +148,9 @@ class FakePage:
 cfg = Config(load_config(str(CFG_PATH)))
 cfg["quiz"]["llm"]["enabled"] = False           # 不联网、不调大模型
 cfg["quiz"]["online_search"]["enabled"] = False
+# 离线测试必须同时关掉第三方题库，否则会打真实 HTTP（本机 tikuAdapter），
+# 11 秒里有 11 秒耗在这上面，与被测逻辑无关。
+cfg["quiz"]["tiku"]["enabled"] = False
 cfg["quiz"]["on_unknown"] = "submit_blank"
 
 status, note = Q.run_quiz(None, cfg, log, FakePage(), FakePopup(), FakeBank(), online=None)

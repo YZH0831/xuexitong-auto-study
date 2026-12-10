@@ -9,6 +9,7 @@
 """
 import re
 import time
+from pathlib import Path
 
 JS_PLAY = """
 (el, rate) => {
@@ -67,7 +68,9 @@ COMPLETION_RULE = re.compile(
     r"|(?:达到|需|满|≥|大于等于)[^。；\n]{0,12}?(\d{1,3})\s*%[^。；\n]{0,20}?(?:完成|任务点)"
 )
 PLAYER_URL_HINTS = ("modules/video", "modules/audio", "modules/live")
-# 超星视频播放器内的批注 / 互动题（选择器取自开源项目 uXueScript 的实测结构）
+# 超星视频播放器内的批注 / 互动题（选择器取自开源项目 uXueScript 的实测结构）。
+# 不同课程/播放器版本的 class 写法并不统一，所以每个部位都给一组候选，
+# 命中即用；全部落空时会把真实 DOM 导出成文件，下次可据此精准修，不必再猜。
 VIDEO_ANNOTATION_CONTINUE = ".ans-videoannotation .continueLearn"
 VIDEO_QUIZ_ROOT = ".ans-videoquiz"
 VIDEO_QUIZ_ITEM = ".tkItem"
@@ -75,6 +78,31 @@ VIDEO_QUIZ_TITLE = ".tkItem_title"
 VIDEO_QUIZ_OPTION = ".ans-videoquiz-opt"
 VIDEO_QUIZ_SUBMIT = "#videoquiz-submit"
 VIDEO_QUIZ_CONTINUE = "#videoquiz-continue"
+
+VIDEO_QUIZ_ROOT_CANDIDATES = (
+    ".ans-videoquiz", "[class*='ans-videoquiz']", "[class*='videoquiz']",
+    "[class*='video-quiz']", "[id*='videoquiz']",
+)
+VIDEO_QUIZ_ITEM_CANDIDATES = (
+    ".tkItem", ".tk_item", "[class*='tkItem']", "[class*='tk_item']",
+    ".ans-videoquiz .topic", ".topic", ".question", ".subject",
+)
+VIDEO_QUIZ_TITLE_CANDIDATES = (
+    ".tkItem_title", "[class*='tkItem_title']", ".topic-title", ".title",
+    ".subject-describe", "h3", "h4",
+)
+VIDEO_QUIZ_OPTION_CANDIDATES = (
+    ".ans-videoquiz-opt", "[class*='videoquiz-opt']", "[class*='option']",
+    ".opt", "label", "li",
+)
+VIDEO_QUIZ_SUBMIT_CANDIDATES = (
+    "#videoquiz-submit", "[id*='videoquiz-submit']", "[class*='submit']",
+    "text=提交", "text=确定",
+)
+VIDEO_QUIZ_CONTINUE_CANDIDATES = (
+    "#videoquiz-continue", "[id*='videoquiz-continue']", "[id*='continue']",
+    "text=继续学习", "text=继续",
+)
 # 从高到低探测；播放器拒绝时自动降到下一档。
 SPEED_CANDIDATES = (3.0, 2.5, 2.0, 1.75, 1.5, 1.25)
 
@@ -412,24 +440,167 @@ def find_network_error(page):
     return None
 
 
-def solve_video_quiz(frame, log, solver, quiz_root=None):
+def _query_all(root, selectors):
+    """按候选顺序取第一批命中的元素，返回 (元素列表, 命中的选择器)。"""
+    for sel in selectors:
+        try:
+            got = root.query_selector_all(sel) or []
+        except Exception:  # noqa: BLE001
+            continue
+        if got:
+            return got, sel
+    return [], ""
+
+
+def _query_one(root, selectors):
+    """按候选顺序取第一个命中的元素，返回 (元素, 命中的选择器)。"""
+    for sel in selectors:
+        try:
+            got = root.query_selector(sel)
+        except Exception:  # noqa: BLE001
+            continue
+        if got is not None:
+            return got, sel
+    return None, ""
+
+
+def _dump_quiz_dom(root, frame, log, dump_dir, tag):
+    """选择器全落空时，把弹题真实 DOM 导出成文件，方便按实际结构修。"""
+    if not dump_dir:
+        return ""
+    html = ""
+    for getter in (
+        lambda: root.evaluate("el => el.outerHTML") if root is not None else "",
+        lambda: frame.evaluate("() => document.body ? document.body.innerHTML : ''"),
+    ):
+        try:
+            html = getter() or ""
+        except Exception:  # noqa: BLE001
+            html = ""
+        if html:
+            break
+    if not html:
+        return ""
+    try:
+        d = Path(dump_dir)
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / f"videoquiz_dom_{tag}.html"
+        path.write_text(html, encoding="utf-8")
+        log.warning(f"  已导出弹题真实 DOM：{path.name}（据此可精准修选择器）")
+        return str(path)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+# 同一道弹题最多尝试几次：失败后弹题往往还挂在页面上，播放循环每 4 秒就会
+# 再撞见一次。不设上限的话，同一道题会把联网额度（默认 40 次）和大模型额度烧光。
+QUIZ_MAX_ATTEMPTS = 2
+_QUIZ_ATTEMPTS = {}
+# 选项「已选中」的 class 标记（整词比对）。刻意不含 "on"：它是太常见的子串。
+_SELECTED_CLASS_TOKENS = {"selected", "checked", "active", "is-checked", "on",
+                          "is-selected", "isChecked", "is-active"}
+
+
+def _option_selected(opt):
+    """判断选项是否被选中，返回 (已选中, 状态是否可观测)。
+
+    - 选项里有 <input>：以 input.checked 为准（可观测、最可靠）。
+    - 没有 input：看选项自身 class / aria-checked 上的选中标记；有标记算选中。
+    - 两者都没有：属于「无法判断」，**不能当成没选中**——真实播放器里确实存在
+      不暴露任何选中状态的选项，把它当失败会导致「一律拒答、全部转人工」。
+    """
+    try:
+        inp = opt.query_selector("input")
+    except Exception:  # noqa: BLE001
+        inp = None
+    if inp is not None:
+        try:
+            return bool(inp.is_checked()), True
+        except Exception:  # noqa: BLE001
+            return False, False
+    # class 按整词比对：不能用子串——"option" 本身就含 "on"，子串匹配会让校验形同虚设
+    try:
+        cls_tokens = set(re.split(r"[\s]+", (opt.get_attribute("class") or "").lower()))
+    except Exception:  # noqa: BLE001
+        cls_tokens = set()
+    if cls_tokens & _SELECTED_CLASS_TOKENS:
+        return True, True
+    try:
+        raw_cls = (opt.get_attribute("class") or "").lower()
+    except Exception:  # noqa: BLE001
+        raw_cls = ""
+    if "selected" in raw_cls or "is-checked" in raw_cls:
+        return True, True
+    try:
+        aria = (opt.get_attribute("aria-checked") or "").strip().lower()
+    except Exception:  # noqa: BLE001
+        aria = ""
+    if aria in ("true", "1"):
+        return True, True
+    return False, False
+
+
+def _select_option(opt):
+    """选中一个选项，返回 (是否视为成功, 说明)。
+
+    依次尝试 input → label → 选项容器，每点一次就核对一次：
+    - 可观测且已选中 → 成功；
+    - 可观测但没选中（典型：label 没和 input 关联，点了 input 没反应）→ 换下一种点法；
+    - 无法观测 → 没有证据说它没生效，按成功处理（与改动之前的行为一致），
+      绝不因为「看不见状态」而拒答。
+    """
+    clicked_any = False
+    for getter in (
+        lambda: opt.query_selector("input"),
+        lambda: opt.query_selector("label"),
+        lambda: opt,
+    ):
+        try:
+            el = getter()
+        except Exception:  # noqa: BLE001
+            el = None
+        if el is None:
+            continue
+        try:
+            el.click(timeout=2500)
+        except Exception:  # noqa: BLE001
+            continue
+        clicked_any = True
+        selected, observable = _option_selected(opt)
+        if selected or not observable:
+            return True, ""
+    if clicked_any:
+        return False, "能观测到选中状态，但三种点法都没让它变成选中"
+    return False, "选项里找不到可点击的元素"
+
+
+def solve_video_quiz(frame, log, solver, quiz_root=None, dump_dir=None, tag=""):
     """尝试用外部答题器完成当前视频弹题，返回 (是否已提交, 说明)。
 
     结构参考超星播放器：.ans-videoquiz / .tkItem / .ans-videoquiz-opt /
-    #videoquiz-submit / #videoquiz-continue。
+    #videoquiz-submit / #videoquiz-continue。不同版本 class 写法不一，
+    因此每个部位按候选列表依次尝试；全部落空时导出真实 DOM 供排查。
     """
     try:
-        root = quiz_root or frame.query_selector(VIDEO_QUIZ_ROOT)
+        root = quiz_root
+        if root is None:
+            root, _ = _query_one(frame, VIDEO_QUIZ_ROOT_CANDIDATES)
         if root is None or not root.is_visible():
             return False, "未找到视频弹题容器"
-        items = root.query_selector_all(VIDEO_QUIZ_ITEM) or []
+        items, item_sel = _query_all(root, VIDEO_QUIZ_ITEM_CANDIDATES)
         if not items:
+            _dump_quiz_dom(root, frame, log, dump_dir, tag or "noitem")
             return False, "视频弹题没有题目项"
+        solved_keys = []
         for item in items:
-            title = _text_of(item.query_selector(VIDEO_QUIZ_TITLE)) or _text_of(item)
-            options = item.query_selector_all(VIDEO_QUIZ_OPTION) or []
+            title_el, _ = _query_one(item, VIDEO_QUIZ_TITLE_CANDIDATES)
+            title = _text_of(title_el) if title_el is not None else ""
+            if not title:
+                title = _text_of(item)
+            options, opt_sel = _query_all(item, VIDEO_QUIZ_OPTION_CANDIDATES)
             if not title or len(options) < 2:
-                return False, "视频弹题题干/选项不完整"
+                _dump_quiz_dom(root, frame, log, dump_dir, tag or "noopt")
+                return False, f"视频弹题题干/选项不完整（选项选择器 {opt_sel or '未命中'}）"
             texts = [_text_of(o) for o in options]
             inputs = []
             for opt in options:
@@ -442,54 +613,117 @@ def solve_video_quiz(frame, log, solver, quiz_root=None):
             qtype = "multi" if is_multi else "single"
             if len(options) == 2 and any(t in ("对", "正确", "√") for t in texts):
                 qtype = "judge"
-            answer, _conf, _reason = solver(
-                title, [{"letter": chr(65 + i), "text": t} for i, t in enumerate(texts)], qtype,
-            )
+            opts = [{"letter": chr(65 + i), "text": t} for i, t in enumerate(texts)]
+            # 同一道题失败过就不再反复搜：否则弹题挂在页面上，播放循环会一直重试，
+            # 把联网额度（默认 40 次）和大模型额度白白烧光。
+            key = (title or "")[:60]
+            tried = _QUIZ_ATTEMPTS.get(key, 0)
+            if tried >= QUIZ_MAX_ATTEMPTS:
+                return False, f"该弹题已尝试 {tried} 次仍失败，不再重复搜：{key[:24]}"
+            _QUIZ_ATTEMPTS[key] = tried + 1
+            solved_keys.append(key)
+            answer, _conf, _reason = solver(title, opts, qtype)
             if not answer:
                 return False, f"视频弹题未得到答案：{title[:30]}"
-            letters = set(re.findall(r"[A-Z]", str(answer).upper()))
+            # 联网搜题可能返回选项正文（如"以上都是"）而非字母 → 按正文反查字母
+            try:
+                from .online_answer import resolve_letters
+                letters = resolve_letters(str(answer), opts)
+            except Exception:  # noqa: BLE001
+                letters = set()
+            if not letters:
+                letters = set(re.findall(r"[A-Z]", str(answer).upper()))
             if not letters:
                 if str(answer).strip() in ("对", "正确", "√"):
                     letters = {"A"}
                 elif str(answer).strip() in ("错", "不正确", "×"):
                     letters = {"B"}
             clicked = 0
+            missed = []
             for i, opt in enumerate(options):
-                if chr(65 + i) not in letters:
+                letter = chr(65 + i)
+                if letter not in letters:
                     continue
-                try:
-                    label = opt.query_selector("label") or opt
-                    label.click(timeout=2500)
+                ok_sel, why = _select_option(opt)
+                if ok_sel:
                     clicked += 1
-                except Exception:  # noqa: BLE001
-                    continue
+                else:
+                    # 只有「能观测到状态、且确实没选中」才走到这里（典型：label 没和
+                    # input 关联）。这时提交就是交白卷还报成功，必须拒绝。
+                    missed.append(f"{letter}({why})")
+            if missed:
+                return False, (f"视频弹题选项未能真正选中：{'；'.join(missed)}"
+                               f"（答案 {answer}）→ 不提交，避免交白卷")
             if not clicked:
                 return False, f"视频弹题答案无法落到选项：{answer}"
-        submit = root.query_selector(VIDEO_QUIZ_SUBMIT) or frame.query_selector(VIDEO_QUIZ_SUBMIT)
+        submit, _ = _query_one(root, VIDEO_QUIZ_SUBMIT_CANDIDATES)
+        if submit is None:
+            submit, _ = _query_one(frame, VIDEO_QUIZ_SUBMIT_CANDIDATES)
         if submit is not None and submit.is_visible():
             submit.click(timeout=3000)
             frame.wait_for_timeout(800)
         cont = None
         for _ in range(4):
-            cont = root.query_selector(VIDEO_QUIZ_CONTINUE) or frame.query_selector(VIDEO_QUIZ_CONTINUE)
+            cont, _ = _query_one(root, VIDEO_QUIZ_CONTINUE_CANDIDATES)
+            if cont is None:
+                cont, _ = _query_one(frame, VIDEO_QUIZ_CONTINUE_CANDIDATES)
             if cont is not None and cont.is_visible():
                 cont.click(timeout=3000)
                 break
             frame.wait_for_timeout(500)
         log.info("  视频弹题已自动作答并提交")
+        # 提交后必须确认弹题真的消失了：否则「点了提交但平台没认」会被报成成功，
+        # 播放循环继续跑，而任务点其实没完成。宁可报失败让上层重试/转人工。
+        # 实测踩坑：平台受理提交要等一次网络往返，「继续学习」按钮和弹层消失都可能晚于
+        # 原来的 6×400ms=2.4 秒窗口——明明提交成功却被记成人工。所以把窗口拉长到 10 秒，
+        # 期间「继续学习」一旦出现就再点一次（最多 2 次，避免误点页面上的同名按钮）。
+        gone = False
+        waited = 0.0
+        extra_clicks = 0
+        for _ in range(25):
+            still, _ = _query_one(frame, VIDEO_QUIZ_ROOT_CANDIDATES)
+            if still is None:
+                gone = True
+                break
+            try:
+                if not still.is_visible():
+                    gone = True
+                    break
+            except Exception:  # noqa: BLE001
+                gone = True
+                break
+            if extra_clicks < 2:
+                cont2, _ = _query_one(still, VIDEO_QUIZ_CONTINUE_CANDIDATES)
+                if cont2 is None:
+                    cont2, _ = _query_one(frame, VIDEO_QUIZ_CONTINUE_CANDIDATES)
+                try:
+                    if cont2 is not None and cont2.is_visible():
+                        cont2.click(timeout=2000)
+                        extra_clicks += 1
+                except Exception:  # noqa: BLE001
+                    pass
+            frame.wait_for_timeout(400)
+            waited += 0.4
+        if not gone:
+            return False, (f"视频弹题已提交但弹层未消失（等待 {waited:.1f} 秒，"
+                           f"平台可能未受理）")
+        # 答成功了就把失败计数清掉：这道题以后再出现（复习/重播）仍可正常作答，
+        # 否则「失败额度」会被一次成功白白占掉。
+        for k in solved_keys:
+            _QUIZ_ATTEMPTS.pop(k, None)
         return True, "视频弹题已自动作答"
     except Exception as exc:  # noqa: BLE001
         log.warning(f"  视频弹题自动作答失败: {str(exc)[:100]}")
         return False, "视频弹题自动作答异常"
 
 
-def tick_video_overlays(page, log, quiz_solver=None):
+def tick_video_overlays(page, log, quiz_solver=None, dump_dir=None):
     """处理视频播放期间的批注/互动题。
 
     返回：
       continue    — 已点击批注的“继续学习”
       quiz_solved — 弹题已自动作答
-      quiz        — 检测到视频互动题但无法作答（交给本地助手/人工）
+      quiz        — 检测到视频互动题但联网/大模型均未答出（转人工）
       ""          — 无覆盖层
     """
     frames = []
@@ -508,19 +742,140 @@ def tick_video_overlays(page, log, quiz_solver=None):
             continue
     for frame in frames:
         try:
-            quiz = frame.query_selector(VIDEO_QUIZ_ROOT)
+            quiz, _ = _query_one(frame, VIDEO_QUIZ_ROOT_CANDIDATES)
             if quiz is not None and quiz.is_visible():
                 if quiz_solver is not None:
-                    ok, detail = solve_video_quiz(frame, log, quiz_solver, quiz)
+                    ok, detail = solve_video_quiz(
+                        frame, log, quiz_solver, quiz, dump_dir=dump_dir,
+                        tag=time.strftime("%H%M%S"),
+                    )
                     if ok:
                         return "quiz_solved"
-                    log.warning(f"  {detail} → 转本地助手/人工")
+                    log.warning(f"  {detail} → 联网/大模型均未答出，转人工")
                 else:
-                    log.warning("  检测到视频弹题（未配置大模型）→ 转本地助手/人工")
+                    log.warning("  检测到视频弹题（联网搜题与大模型均不可用）→ 转人工")
                 return "quiz"
         except Exception:  # noqa: BLE001
             continue
     return ""
+
+
+def _opt(section, key, default):
+    """安全读配置：缺段 / 缺键 / 传入普通 dict 都回退默认值，不让答题器构造失败。"""
+    try:
+        return section.get(key, default)
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def build_popup_solver(session, cfg, log, llm=None):
+    """构造视频弹题答题器：**本地题库 → 联网搜题 → 大模型** 三级。
+
+    返回 (solver, 描述文本)；没有任何一级可用时返回 (None, "")。
+
+    提出来而不是写成 play_video 里的闭包，是为了能单独测试这条链路——
+    它是整轮里最容易静默出错的部分（答错、循环核对、交白卷都发生在这里）。
+
+    复用 runner 挂在 session 上的 online / bank 实例，共享搜索额度、节流与冷却，
+    避免每个视频新建实例把「单次运行上限」重置、触发风控。
+
+    联网方式由 video.popup_online_mode 决定（single / cross / off）：
+    弹题出现时视频是暂停的，且搜索额度整轮共享，所以默认只做单源搜一次。
+
+    llm 参数供测试注入假模型（避免测试真发 API 请求烧额度）；默认按配置创建。
+    """
+    online = getattr(session, "online", None)
+    online_ok = online is not None and bool(getattr(online, "enabled", False))
+    mode = str(_opt(getattr(cfg, "video", None), "popup_online_mode", "single") or "single").lower()
+    if mode not in ("single", "cross", "off"):
+        mode = "single"
+    if mode == "off":
+        online_ok = False
+    use_cross = (mode == "cross"
+                 and bool(_opt(_opt(getattr(cfg, "quiz", None), "online_search", None),
+                               "cross_check", True))
+                 and hasattr(online, "search_cross"))
+    bank = getattr(session, "bank", None)
+    if llm is None:
+        try:
+            from .llm_answer import LLMAnswer
+            _llm = LLMAnswer(cfg, log)
+            if _llm.available()[0]:
+                llm = _llm
+        except Exception as exc:  # noqa: BLE001
+            log.debug(f"  视频弹题大模型初始化失败: {str(exc)[:80]}")
+
+    if not (online_ok or llm is not None):
+        return None, ""
+
+    def _remember(stem, ans, qtype, source):
+        """把答出来的弹题沉淀进题库：下次同一题直接命中，不再烧搜索/大模型额度。"""
+        if bank is None or not ans:
+            return
+        try:
+            bank.record(stem, ans, qtype, source=source)
+        except Exception as exc:  # noqa: BLE001
+            log.debug(f"  弹题答案入库失败（忽略）: {str(exc)[:60]}")
+
+    def solver(stem, options, qtype="single"):
+        # ⓪ 本地题库：最快、零额度，同一道弹题第二次遇到直接命中
+        if bank is not None:
+            try:
+                hit = bank.lookup(stem)
+                if hit and hit.get("answer"):
+                    src = hit.get("source", "online")
+                    log.info(f"  视频弹题命中本地题库（{src}）：{stem[:24]}… → {hit['answer']}")
+                    return hit["answer"], (0.95 if hit.get("verified") else 0.7), \
+                        f"本地题库({src})"
+            except Exception as exc:  # noqa: BLE001
+                log.debug(f"  弹题查题库失败（忽略）: {str(exc)[:60]}")
+        # ① 联网搜题
+        if online_ok:
+            try:
+                ans = None
+                agree = False
+                if use_cross:
+                    cres = online.search_cross(session.context, stem, options, qtype) or {}
+                    ans = cres.get("answer")
+                    agree = bool(cres.get("agree"))
+                elif hasattr(online, "search"):
+                    ans = online.search(session.context, stem, options, qtype)
+                if ans:
+                    log.info(f"  视频弹题联网作答：{stem[:24]}… → {ans}")
+                    if agree:
+                        log.info("  该答案双源一致")
+                        source, conf, why = "cross_checked", 0.9, "联网搜题（双源一致）"
+                    elif use_cross:
+                        # 双源都搜了却只有一方命中：把握不大，明说，别让它悄悄混过去
+                        log.warning("  ⚠ 该答案仅单源命中（未达双源一致），把握有限")
+                        source, conf, why = "online", 0.6, "联网搜题（仅单源）"
+                    else:
+                        log.info("  单源结果（popup_online_mode=single，未做双源核对）")
+                        source, conf, why = "online", 0.6, "联网搜题（单源）"
+                    _remember(stem, ans, qtype, source)
+                    return ans, conf, why
+            except Exception as exc:  # noqa: BLE001
+                log.warning(f"  视频弹题联网搜题异常（转大模型）: {str(exc)[:80]}")
+        # ② 大模型兜底
+        if llm is not None:
+            try:
+                ans, conf, reason = llm.solve(stem, options, qtype)
+                if ans:
+                    log.info(f"  视频弹题大模型作答：{stem[:24]}… → {ans}")
+                    _remember(stem, ans, qtype, "llm")
+                return ans, conf, reason
+            except Exception as exc:  # noqa: BLE001
+                log.warning(f"  视频弹题大模型异常: {str(exc)[:80]}")
+        return None, 0.0, "联网搜题与大模型均未得出答案"
+
+    parts = []
+    if bank is not None:
+        parts.append("本地题库")
+    if online_ok:
+        parts.append("联网搜题(双源)" if use_cross else "联网搜题(单源)")
+    if llm is not None:
+        parts.append("大模型")
+    return solver, " → ".join(parts)
 
 
 def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=None,
@@ -571,20 +926,14 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
         log.info(f"  平台要求累计观看 {rule_min} 分钟")
     log.info(f"  完成线: 观看 {completion:.0%} 即视为完成")
 
-    # 视频弹题自动作答（只在配置了可用大模型时启用；否则转本地助手/人工）。
+    # 视频弹题自动作答：本地题库 → 联网搜题 → 大模型 → 都没有才转人工。
     quiz_solver = None
     if bool(vcfg.get("answer_popup_quiz", True)):
-        try:
-            from .llm_answer import LLMAnswer
-            _llm = LLMAnswer(cfg, log)
-            _ok, _why = _llm.available()
-            if _ok:
-                quiz_solver = _llm.solve
-                log.info("  视频弹题自动作答：已启用（大模型）")
-            else:
-                log.debug(f"  视频弹题自动作答未启用：{_why}")
-        except Exception as exc:  # noqa: BLE001
-            log.debug(f"  视频弹题自动作答初始化失败: {str(exc)[:80]}")
+        quiz_solver, desc = build_popup_solver(session, cfg, log)
+        if quiz_solver is not None:
+            log.info("  视频弹题自动作答：已启用（" + desc + "）")
+        else:
+            log.debug("  视频弹题自动作答未启用：联网搜题与大模型均不可用")
 
     if require_real_watch:
         # 直播回放的完成条件是“累计观看时长 ≥ 总时长×完成线”，
@@ -618,6 +967,7 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
     # 网络线路自动切换：公网1 → 公网2 → 本校，每 10 秒查一次错误提示
     line_attempt = 0
     line_next_at = 15.0
+    rate_resets = 0            # 播放器把倍速改回去的次数
 
     while True:
         # 平台弹出「多终端登录」提示：这条只是"有设备登入"的通知，本程序自身重新登录
@@ -661,9 +1011,24 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
                 frame = frame2
             continue
 
+        # ★ 倍速保持：播放器常把 playbackRate 偷偷改回 1x（防刷课）。
+        #   旧实现只在开头和弹窗时设一次，之后只读不写——日志写着「采用 3x」，
+        #   实际却按 1x 播放（实测三个区间精确 1.00x）。这里发现被改回就立刻改回来。
+        actual_rate = float(state.get("rate") or 1.0)
+        if rate > 1.01 and actual_rate + 0.01 < rate and not state.get("paused"):
+            try:
+                got = float(el.evaluate(JS_SET_RATE, rate) or 1.0)
+                rate_resets += 1
+                if rate_resets <= 3 or rate_resets % 20 == 0:
+                    log.warning(f"  播放器把倍速改回 {actual_rate:g}x → 已重设为 {got:g}x"
+                                f"（本视频第 {rate_resets} 次）")
+            except Exception as exc:  # noqa: BLE001
+                log.debug(f"  重设倍速失败（忽略）: {str(exc)[:60]}")
+
         if elapsed - last_overlay_check >= 4:
             last_overlay_check = elapsed
-            overlay = tick_video_overlays(page, log, quiz_solver=quiz_solver)
+            overlay = tick_video_overlays(page, log, quiz_solver=quiz_solver,
+                                          dump_dir=getattr(cfg, "output_dir", None))
             if overlay == "continue":
                 _kick(el, rate, frame, log)
             elif overlay == "quiz_solved":
@@ -839,7 +1204,7 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
         if int(elapsed) % 60 < poll and dur > 0:
             extra = f" · 已真实观看 {real_watch/60:.1f} 分钟" if require_real_watch else ""
             log.info(f"  进度 {ct:.0f}/{dur:.0f}s ({ct/dur*100:.0f}%)"
-                     f" · 完成线 {completion:.0%}{extra}")
+                     f" · 完成线 {completion:.0%} · 实际倍速 {actual_rate:g}x{extra}")
         time.sleep(poll)
 
     # 给平台一点时间登记完成状态。

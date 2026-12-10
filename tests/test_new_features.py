@@ -323,7 +323,7 @@ args8 = argparse.Namespace(select="", pick=False, list_courses=False, dry_run=Tr
                            only="video", headless=True, course="", config="config.yaml")
 runner8 = Runner(Config(load_config(str(CFG_PATH))), log, args8)
 runner8.task_count = 0
-runner8._handle_live = lambda page, ch: ("done", "直播回放：已播完")
+runner8._handle_live = lambda page, ch, **kw: ("done", "直播回放：已播完")
 runner8._placeholder_note = lambda cards: (_ for _ in ()).throw(
     AssertionError("直播模块不应先走占位跳过")
 )
@@ -555,15 +555,41 @@ class _LivePage:
         return None
 
 
+_pages13 = []
+
+
+class _LiveEl13:
+    def inner_text(self):
+        return "直播"
+
+    def get_attribute(self, name):
+        return ""
+
+    def scroll_into_view_if_needed(self, timeout=0):
+        return None
+
+    def click(self, timeout=0):
+        _pages13.append(_LivePage())
+
+
+class _LiveFrame13:
+    def evaluate(self, js):
+        return "" if "#openUrl" in js else True
+
+    def frame_element(self):
+        raise RuntimeError("no frame element")
+
+
 runner13 = Runner(Config(load_config(str(CFG_PATH))), log, argparse.Namespace(
     select="", pick=False, list_courses=False, dry_run=True,
     only="", headless=True, course="", config="config.yaml"))
 runner13.session = type("S", (), {
     "click_capture": lambda self, page, el, wait_s=0: (_LivePage(), True),
     "close_page": lambda self, page: None,
+    "context": type("C", (), {"pages": _pages13})(),
 })()
 runner13.popup = type("P", (), {"tick": lambda self, page=None: None})()
-runner13._find_live_entry = lambda page: (object(), object())
+runner13._find_live_entry = lambda page, scope=None: (_LiveFrame13(), _LiveEl13())
 runner13._ensure_session = lambda context="": True
 _seen13 = {}
 _orig_detect13 = video_mod.detect_completion_ratio
@@ -1037,7 +1063,7 @@ video_mod.prepare_player = lambda player, log: None
 video_mod.detect_rules = lambda page: (None, False)
 video_mod.detect_completion_ratio = lambda page, default=None: 0.9
 video_mod.probe_playback_rate = lambda el, rate=3.0: 1.0
-video_mod.tick_video_overlays = lambda page, log, quiz_solver=None: ""
+video_mod.tick_video_overlays = lambda page, log, quiz_solver=None, **kw: ""
 
 try:
     # ① 进度已在 95%：必须回到片头，并按真实观看秒数判定

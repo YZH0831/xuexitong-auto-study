@@ -8,6 +8,9 @@
 
 退出码：0 = 干净；1 = 发现疑似泄露（会列出 文件:行号 与脱敏后的片段）。
 
+除了扫「将被提交的文件」，默认模式还会检查本地备份 config.yaml.bak 里有没有留下
+明文 api_key（备份不需要密钥；它被 gitignore，普通扫描按设计是跳过它的）。
+
 配合 `.githooks/pre-commit` 使用（`bash tools/install_hooks.sh` 一键安装）。
 """
 import argparse
@@ -42,6 +45,16 @@ ALLOW_LIST = {
     "tools/check_secrets.py",
     "data/font_map_table.json",   # 开源字形哈希表，键都是数字哈希，会误报成手机号
 }
+
+# ---------- 本地私有文件的密钥形态检查 ----------
+# config.yaml / config.yaml.bak 含密钥，被 gitignore，扫描器按设计跳过它们——
+# 但这正是个盲区：明文 Key 落在备份里时，主文件已是密文、扫描也报「通过」。
+# 实测踩坑：用 SetDeepSeekKey 加密迁移时，旧明文正好被备份进了 config.yaml.bak。
+# 备份只是给「配置写坏了」兜底的，根本不需要带密钥，所以这里要求：
+# 备份里的 api_key 只能是空值或 DPAPI 密文（dpapi:…），否则报错。
+LOCAL_KEY_FILES = ("config.yaml.bak",)
+API_KEY_LINE = re.compile(r'^\s*api_key\s*:\s*(["\']?)([^"\'#\s]+)\1')
+ENCRYPTED_KEY_PREFIX = "dpapi:"
 
 
 def mask(s):
@@ -93,6 +106,32 @@ def scan_file(path):
     return hits
 
 
+def scan_local_key_files():
+    """检查本地备份文件里有没有留下明文 Key。返回 hits 列表（与 scan_file 同构）。
+
+    只在「扫全量」模式（默认 / --all）下调用：它防的是磁盘上的泄露，
+    与「这次提交带没带密钥」无关，所以不放进 --staged 的提交拦截里。
+    """
+    hits = []
+    for name in LOCAL_KEY_FILES:
+        path = ROOT / name
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except Exception:  # noqa: BLE001
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            m = API_KEY_LINE.match(line)
+            if not m:
+                continue
+            value = m.group(2)
+            if value.startswith(ENCRYPTED_KEY_PREFIX):
+                continue
+            hits.append((name, lineno, "备份文件含明文密钥", mask(value)))
+    return hits
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--all", action="store_true", help="连被 gitignore 的文件也扫（自测）")
@@ -103,6 +142,8 @@ def main():
     for f in iter_files(all_files=args.all, staged=args.staged):
         checked += 1
         hits.extend(scan_file(f))
+    if not args.staged:
+        hits.extend(scan_local_key_files())
 
     if not hits:
         print(f"✔ 密钥扫描通过（检查了 {checked} 个文件，未发现密钥/Cookie/手机号）")
@@ -114,7 +155,9 @@ def main():
     print("\n处理办法：")
     print("  1) 密钥/密码请放到 config.yaml（已被 .gitignore 排除），不要写进代码或文档；")
     print("  2) 如果确实要写示例，用占位符 sk-你的key；")
-    print("  3) 误报可加到 tools/check_secrets.py 的 ALLOW_LIST。")
+    print("  3) 误报可加到 tools/check_secrets.py 的 ALLOW_LIST；")
+    print("  4) [备份文件含明文密钥] 重新运行 SetDeepSeekKey.bat 保存一次（会自动加密并"
+          "清理备份），或直接删掉该备份文件。")
     return 1
 
 

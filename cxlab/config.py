@@ -65,7 +65,12 @@ DEFAULTS = {
         # 完成后按页面完成线（常见 90%）停止，不再一律播到 100%。
         "speed": 3.0,
         "duration_required_1x": True,
-        "answer_popup_quiz": True,   # 视频弹题：大模型可用时自动作答；否则转本地助手/人工
+        "answer_popup_quiz": True,   # 视频弹题：本地题库 → 联网搜题 → 大模型，均失败才转人工
+        # 弹题的联网方式。弹题出现时视频是暂停的，搜得越久卡得越久，而且搜索额度是整轮共享的：
+        #   single = 单源搜一次（默认：约 8 秒、耗 1 次额度）
+        #   cross  = 双源核对（最准，但一道题最多 4 次额度、约 35 秒）
+        #   off    = 不联网，直接走大模型
+        "popup_online_mode": "single",
         "timeout_per_video_min": 120,
         "poll_interval_s": 3,
     },
@@ -124,6 +129,15 @@ DEFAULTS = {
             "min_interval_s": 8,      # 两次搜索的最小间隔（防触发风控）
             "timeout_s": 20,
             "skip_when_obfuscated": True,  # 题面被字体混淆时跳过联网搜索（搜了也没用）
+            # ---- 后台搜题 ----
+            # true=先用 HTTP 直取搜索页（不开窗口、不抢焦点，视频页不会转入后台被平台停表）；
+            # 取不到有效内容才退回独立小窗。false=一律开小窗。
+            "background_fetch": True,
+            "search_window_width": 460,    # 退路小窗尺寸（像素）
+            "search_window_height": 360,
+            # 双源核对一道题最多耗 4 次搜索（两源 × 主查询+兜底）。剩余额度低于此值时
+            # 本题退化为单源，把额度留给后面的题，避免前几章就把 40 次吃光。
+            "quota_reserve": 8,
         },
     },
     "humanize": {

@@ -29,6 +29,23 @@ TYPE_LABEL = {
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# 浏览器/页面被关闭的特征：用户关了窗口、浏览器崩溃等。
+# 这种状态下继续跑只会对每个章节反复报错，必须立刻停而不是硬撑完 65 个章节。
+_BROWSER_GONE_MARKERS = (
+    "Target page, context or browser has been closed",
+    "Browser has been closed",
+    "Target closed",
+    "Connection closed",
+)
+
+
+def _is_browser_gone(exc):
+    """判断异常是否「浏览器已被关闭」而非普通业务错误。"""
+    if type(exc).__name__ in ("TargetClosedError", "BrowserClosedError"):
+        return True
+    msg = str(exc)
+    return any(k in msg for k in _BROWSER_GONE_MARKERS)
+
 
 class _FrameScope:
     """把播放器限制到单个任务卡 iframe，但鼠标/弹窗/页面属性仍走真实 page。"""
@@ -92,6 +109,10 @@ class Runner:
         self.humanizer = Humanizer(cfg, log)
         self.session.humanizer = self.humanizer
         self.online = OnlineAnswer(cfg, log)
+        # 视频弹题复用同一个搜题实例（共享额度/节流/冷却），避免每个视频重置上限
+        self.session.online = self.online
+        # 视频弹题也接本地题库：查库优先，答对后沉淀，下次同一题不再烧额度
+        self.session.bank = self.bank
         self.start_ts = time.time()
         log.info(
             f"拟人化操作: {'开启' if self.humanizer.enabled else '关闭'} | "
@@ -172,6 +193,11 @@ class Runner:
                     break
                 except Exception as exc:  # noqa: BLE001
                     self.exit_code = 1
+                    if _is_browser_gone(exc):
+                        self.stop_reason = "浏览器被关闭"
+                        log.error(f"课程 [{course.name}] 中途浏览器被关闭 → 停止后续课程")
+                        self.report.add(course.name, "课程整体", "failed", "浏览器被关闭")
+                        break
                     log.exception(f"课程 [{course.name}] 处理异常: {exc}")
                     self.report.add(course.name, "课程整体", "failed", str(exc)[:120])
                 finally:
@@ -228,6 +254,11 @@ class Runner:
                              "（手机端显示的就是这个数字）")
                 log.info("  说明：日志中的「列表第 N/M 个」是章节序号，不代表已完成数量")
                 log.info("=" * 62)
+            if self.online is not None:
+                try:
+                    self.online.close()      # 关掉搜题用的独立小窗
+                except Exception:  # noqa: BLE001
+                    pass
             if self.session is not None:
                 self.session.close()
             log.info("运行结束")
@@ -251,7 +282,8 @@ class Runner:
                     self.log.info("  已复位到课程主页，开始定位作业入口")
             except Exception as exc:  # noqa: BLE001
                 self.log.debug(f"  复位课程主页失败（继续尝试定位作业）: {str(exc)[:80]}")
-            homework_mod.run_homework(self.session, self.cfg, self.log, self.popup, self.report)
+            homework_mod.run_homework(self.session, self.cfg, self.log, self.popup,
+                                      self.report, self.course)
 
     # ---------------- 平台进度（权威口径） ----------------
     @staticmethod
@@ -811,7 +843,20 @@ class Runner:
                     continue
                 # 拟人化：进入章节前随机滚动页面
                 self.humanizer.scroll(self.session.page)
-                status = self.process_chapter(ch)
+                try:
+                    status = self.process_chapter(ch)
+                except Exception as exc:  # noqa: BLE001
+                    if not _is_browser_gone(exc):
+                        raise
+                    # 浏览器被关掉了：继续跑只会对每个章节反复报错，纯浪费时间。
+                    # 平台侧进度已保存，下次运行会自动续跑。
+                    log.error("检测到浏览器已被关闭 → 立即停止本轮"
+                              "（已完成的章节不会重做，下次运行自动续跑）")
+                    self.report.add(self.course.name, "浏览器关闭", "manual",
+                                    "浏览器被关闭，本轮停止（已完成进度已保存）")
+                    self.stop_reason = "浏览器被关闭"
+                    aborted = True
+                    break
                 # 章节之间的最小间隔（带随机抖动）
                 self.humanizer.task_interval(int(cfg.safety.min_task_interval_s))
                 # 默认直接转人工；只有显式开启 local_repair 才尝试修复并重试一次。
@@ -1949,7 +1994,7 @@ class Runner:
             if cards2 is not None and course_mod.card_type(cards2) == "video":
                 self.task_count += 1
                 # 直播回放必须先重新点 liveHref；直接在知识点页找 <video> 会失败。
-                live2 = self._handle_live(page2, ch, force_rate=1.0)
+                live2 = self._handle_live(page2, ch, force_rate=1.0, scope=cards2)
                 if live2 is not None:
                     status2, note2 = live2
                 else:
@@ -2077,9 +2122,26 @@ class Runner:
             return text[:70] or "(空白页)"
         return None
 
-    def _find_live_entry(self, page):
-        """找直播/回放入口（modules/live 里的 a.liveHref）。"""
-        for f in course_mod.all_frames(page):
+    @staticmethod
+    def _frame_subtree(frame):
+        """某个内容帧及其所有子帧（不含页面上的其它章节残留帧）。"""
+        out = [frame]
+        stack = list(getattr(frame, "child_frames", []) or [])
+        while stack:
+            cur = stack.pop()
+            out.append(cur)
+            stack.extend(getattr(cur, "child_frames", []) or [])
+        return out
+
+    def _find_live_entry(self, page, scope=None):
+        """找直播/回放入口（modules/live 里的 a.liveHref）。
+
+        scope 给定时只在这个内容帧及其子帧里找：切章后旧直播 iframe 可能残留在
+        页面上，全页扫描会把别的知识点的直播错算到当前任务点（实测「21.1 阅读」
+        被误当成直播，真正的阅读任务反而没做）。
+        """
+        frames = self._frame_subtree(scope) if scope is not None else course_mod.all_frames(page)
+        for f in frames:
             try:
                 if "modules/live" not in (f.url or "").lower():
                     continue
@@ -2090,10 +2152,17 @@ class Runner:
                 continue
         return None
 
-    def _handle_live(self, page, ch, force_rate=None):
-        """点进直播卡片，进入 zhibo.chaoxing.com 回放页后按视频播放。"""
+    def _handle_live(self, page, ch, force_rate=None, scope=None):
+        """点进直播卡片，进入回放页后按视频播放。
+
+        实测学习通直播卡片是 `a.liveHref[href="javascript:void(0)"]`：真正的
+        回放地址要等卡片脚本请求完 `/ananas/live/liveinfo` 后现场拼出来，再写进
+        隐藏的 `#openUrl` 并模拟点击开新标签。所以这里不能只看 a 标签的 href，
+        也不能只靠拟人化鼠标坐标点击（卡片在 iframe 里、可能在视口外，坐标点空
+        就会“点了没反应”，日志里表现为「点了直播入口，但没有捕获到直播标签页」）。
+        """
         log = self.log
-        entry = self._find_live_entry(page)
+        entry = self._find_live_entry(page, scope)
         if entry is None:
             return None
         f, el = entry
@@ -2107,6 +2176,19 @@ class Runner:
             log.info(f"  直播完成线：{completion_hint:.0%}")
         else:
             log.info("  直播卡片未写明确完成线 → 由播放器页再检测（找不到则按 100%）")
+        # 卡片文案由 liveinfo 回调写入；文案没出来说明点击事件还没绑上。
+        for _ in range(20):
+            try:
+                ready = bool(f.evaluate(
+                    "() => { const t = document.querySelector('.live-tit');"
+                    " const s = document.querySelector('.liveStatus');"
+                    " return !!((t && t.innerText.trim()) || (s && s.innerText.trim())); }"
+                ))
+            except Exception:  # noqa: BLE001
+                ready = False
+            if ready:
+                break
+            page.wait_for_timeout(500)
         # 记下回放链接：点击有时打不开新标签，直接导航比反复点击更可靠。
         live_href = ""
         try:
@@ -2115,11 +2197,26 @@ class Runner:
             live_href = ""
         if not live_href.lower().startswith("http"):
             live_href = ""
+        # 把卡片和它所在的 iframe 都滚进视口，坐标点击才不会点到空气。
+        try:
+            el.scroll_into_view_if_needed(timeout=3000)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            f.frame_element().scroll_into_view_if_needed(timeout=3000)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             before_pages = {id(p) for p in self.session.context.pages}
         except Exception:  # noqa: BLE001
             before_pages = set()
-        target, _ = self.session.click_capture(page, el, wait_s=12)
+        target = page
+        try:
+            # 先走 Playwright 原生点击：自动滚入视口并做命中校验
+            el.click(timeout=8000)
+        except Exception as exc:  # noqa: BLE001
+            log.debug(f"  直播入口原生点击失败（改用拟人点击）: {str(exc)[:80]}")
+            target, _ = self.session.click_capture(page, el, wait_s=12)
         # click_capture 有时会把新标签页当作“原页面”返回；这里按 URL/新页显式定位。
         live_page = None
         for _ in range(12):
@@ -2132,7 +2229,7 @@ class Runner:
                     u = (p.url or "").lower()
                 except Exception:  # noqa: BLE001
                     continue
-                if "zhibo.chaoxing.com" in u:
+                if "zhibo.chaoxing.com" in u or "live.chaoxing.com" in u:
                     live_page = p
                     break
                 if id(p) not in before_pages and "passport" not in u:
@@ -2140,8 +2237,22 @@ class Runner:
             if live_page is not None:
                 break
             page.wait_for_timeout(500)
-        if live_page is None and "zhibo.chaoxing.com" in (target.url or "").lower():
+        if live_page is None and any(
+                k in (target.url or "").lower()
+                for k in ("zhibo.chaoxing.com", "live.chaoxing.com")):
             live_page = target
+        if live_page is None:
+            # 卡片脚本点击后会把拼好的回放地址写进隐藏的 #openUrl；
+            # 即使新标签被拦，这个地址仍然可以直接导航过去。
+            try:
+                open_href = (f.evaluate(
+                    "() => { const o = document.querySelector('#openUrl');"
+                    " return o ? (o.getAttribute('href') || '') : ''; }") or "").strip()
+            except Exception:  # noqa: BLE001
+                open_href = ""
+            if open_href.lower().startswith("http"):
+                log.info("  卡片已生成回放地址（#openUrl）→ 直接打开")
+                live_href = live_href or open_href
         if live_page is None and live_href:
             # 兜底：点击可能被拦或复用旧标签，直接新开一页导航到回放地址。
             try:
@@ -2162,7 +2273,9 @@ class Runner:
         self.popup.tick(live_page)
         try:
             log.info(f"  直播页已打开: {live_page.url[:100]}")
-            is_replay = "zhibo.chaoxing.com" in (live_page.url or "").lower()
+            page_url = (live_page.url or "").lower()
+            is_replay = any(k in page_url for k in
+                            ("zhibo.chaoxing.com", "live.chaoxing.com"))
             if is_replay:
                 # 平台对直播/回放按“累计观看时长”核验，3x 不计数，
                 # 播放器进度被拖到 90% 也不算完成 → 必须 1x 真实播满。
@@ -2181,6 +2294,143 @@ class Runner:
             if id(live_page) not in before_pages:
                 self.session.close_page(live_page)
 
+    # 阅读任务卡片的入口文案（实测 insertreadV2 显示的是「去阅读」）
+    JS_READER_ENTRY = r"""
+    () => {
+      const score = (t) => {
+        if (t === '去阅读') return 0;
+        if (/去阅读|开始阅读|继续阅读|立即阅读/.test(t)) return 1;
+        return /阅读/.test(t) ? 2 : 9;
+      };
+      const out = [];
+      document.querySelectorAll('a,button,span,div,em,i,p,[onclick]').forEach(el => {
+        const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
+        const s = score(t);
+        if (!t || t.length > 16 || s > 2) return;
+        const r = el.getBoundingClientRect();
+        if (r.width < 4 || r.height < 4) return;
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return;
+        const btn = el.closest('a,button,[onclick],[role="button"],[class*="btn"],[class*="Btn"]');
+        // 只写「阅读」两个字的普通文本不算按钮，必须有可点击祖先才收
+        if (s === 2 && !btn) return;
+        const target = btn || el;
+        if (!out.includes(target)) out.push(target);
+      });
+      out.sort((a, b) => score((a.innerText || '').trim()) - score((b.innerText || '').trim())
+        || (a.innerText || '').length - (b.innerText || '').length);
+      return out.slice(0, 5);
+    }
+    """
+
+    def _find_reader_entry(self, cards):
+        """找阅读任务卡片的入口（实测文案是「去阅读」）。
+
+        旧实现要求 iframe 地址含 insertread，但阅读卡的入口就渲染在
+        knowledge/cards 或其子帧里，按模块名找会全部落空；改为按文案找。
+        """
+        if cards is None:
+            return None
+        for f in self._frame_subtree(cards):
+            try:
+                arr = f.evaluate_handle(self.JS_READER_ENTRY)
+                count = int(arr.evaluate("a => a.length") or 0)
+            except Exception:  # noqa: BLE001
+                continue
+            for i in range(count):
+                try:
+                    el = arr.evaluate_handle("(a, i) => a[i]", i).as_element()
+                except Exception:  # noqa: BLE001
+                    el = None
+                if el is None:
+                    continue
+                try:
+                    if el.is_visible():
+                        return f, el
+                except Exception:  # noqa: BLE001
+                    continue
+        return None
+
+    def _handle_reader(self, page, cards, ch):
+        """点开 insertreadV2 阅读器并浏览；不是阅读卡则返回 None。
+
+        实测「21.1 阅读」：卡片 iframe 只放了一张封面，旧逻辑把它当普通文档，
+        对主页面滚 4 下就报 done，平台一个任务点都没登记（永远 1 个未完成）。
+        """
+        entry = self._find_reader_entry(cards)
+        if entry is None:
+            return None
+        f, el = entry
+        log = self.log
+        try:
+            title = (el.inner_text() or "").strip().replace("\n", " ")[:40] or "阅读"
+        except Exception:  # noqa: BLE001
+            title = "阅读"
+        log.info(f"  发现阅读任务入口：{title} → 打开阅读器")
+        try:
+            el.scroll_into_view_if_needed(timeout=3000)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            f.frame_element().scroll_into_view_if_needed(timeout=3000)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            before_pages = {id(p) for p in self.session.context.pages}
+        except Exception:  # noqa: BLE001
+            before_pages = set()
+        try:
+            el.click(timeout=8000)
+        except Exception as exc:  # noqa: BLE001
+            log.debug(f"  阅读入口原生点击失败（改用拟人点击）: {str(exc)[:80]}")
+            self.session.click_capture(page, el, wait_s=10)
+        reader = None
+        for _ in range(12):
+            try:
+                pages = [p for p in self.session.context.pages if not p.is_closed()]
+            except Exception:  # noqa: BLE001
+                pages = []
+            for p in pages:
+                if id(p) in before_pages:
+                    continue
+                try:
+                    u = (p.url or "").lower()
+                except Exception:  # noqa: BLE001
+                    continue
+                if "passport" in u:
+                    continue
+                reader = p
+                break
+            if reader is not None:
+                break
+            page.wait_for_timeout(500)
+        if reader is None:
+            # 同页内嵌阅读器：翻页器出现在某个 iframe 里才算真的打开了
+            page.wait_for_timeout(1500)
+            try:
+                st = document_mod.doc_state(page)
+            except Exception:  # noqa: BLE001
+                st = {}
+            if st.get("total") or st.get("cur"):
+                reader = page
+        if reader is None:
+            log.warning("  点了阅读入口但没有打开阅读器 → 回退为卡片滚动")
+            return None
+        try:
+            reader.bring_to_front()
+        except Exception:  # noqa: BLE001
+            pass
+        reader.wait_for_timeout(3000)
+        self.popup.tick(reader)
+        try:
+            log.info(f"  阅读器已打开: {(reader.url or '')[:100]}")
+            status, note = document_mod.browse_document(
+                self.session, self.cfg, log, reader, self.popup, None)
+            return status, f"阅读器：{note}"
+        finally:
+            if id(reader) not in before_pages:
+                self.session.close_page(reader)
+
     def _handle_card(self, page, cards, ctype, ch):
         log, cfg = self.log, self.cfg
         if not self._should_handle(ctype):
@@ -2188,7 +2438,8 @@ class Runner:
         self.task_count += 1
         # 直播模块外层可能写着“敬请期待”，但内层仍有可回放入口；
         # 必须先点 liveHref，不能直接按占位页跳过。
-        live_result = self._handle_live(page, ch)
+        # scope=cards：只认当前内容帧里的直播，避免把残留的别章直播算进来。
+        live_result = self._handle_live(page, ch, scope=cards)
         if live_result is not None:
             return live_result
         ph = self._placeholder_note(cards)
@@ -2206,6 +2457,9 @@ class Runner:
                     keepalive=self._ensure_session,
                 )
             if ctype == "document":
+                read_result = self._handle_reader(page, cards, ch)
+                if read_result is not None:
+                    return read_result
                 return document_mod.browse_document(self.session, cfg, log, page, self.popup, None)
             if ctype == "quiz":
                 return self._handle_quiz(page, ch)

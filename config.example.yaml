@@ -54,7 +54,12 @@ video:
   speed: 3.0                    # 默认从 3x 开始探测，选播放器实际支持的最高档；
                                 # 平台明确“禁止倍速”时仍强制 1x
   duration_required_1x: true    # 有“禁止倍速/累计观看 N 分钟”要求时强制真实 1 倍速
-  answer_popup_quiz: true       # 视频弹题：大模型可用时自动作答；否则转本地助手/人工
+  answer_popup_quiz: true       # 视频弹题：本地题库 → 联网搜题 → 大模型，三级都失败才转人工
+  # 弹题的联网方式。弹题出现时视频是暂停的，搜得越久卡得越久，且搜索额度整轮共享：
+  #   single = 单源搜一次（默认，约 8 秒、耗 1 次额度）
+  #   cross  = 双源核对（最准，但一道题最多耗 4 次额度、约 35 秒）
+  #   off    = 不联网，直接走大模型
+  popup_online_mode: single
   timeout_per_video_min: 120    # 单个视频最长等待(分钟)
   poll_interval_s: 3            # 播放状态轮询间隔(秒)
 
@@ -100,6 +105,9 @@ quiz:
     conflict_policy: prefer_zuoyebang  # 冲突采信：prefer_zuoyebang / prefer_search / manual
     engine_order: [bing, baidu, sogou]  # 通用通道引擎顺序（被限流自动降级）
     zuoyebang_engine: sogou       # 作业帮通道引擎（与主引擎不同可增强独立性）
+                                  # 搜狗对部分网络会弹验证码页；被拦后第二源会回退到其它引擎，
+                                  # 此时若与源①同引擎，程序会按「单源」处理而不是当双源一致。
+                                  # 想要稳定的独立第二源可改 baidu。
     enabled: true                 # 是否启用联网搜题
     engine: bing                  # bing | baidu
     max_searches: 40              # 单次运行最多联网搜索次数（频率控制）
@@ -107,15 +115,26 @@ quiz:
     timeout_s: 20                 # 单次搜索超时(秒)
     skip_when_obfuscated: true    # 题面被字体混淆时跳过联网搜索（搜索无意义）
     reverify_unverified: true     # 本地"未验证"答案遇到联网双源一致的不同答案时，以联网为准
+    # ---- 后台搜题 ----
+    # true = 优先用 HTTP 直接取搜索页：不开窗口、不抢焦点（在主窗口开新标签会让学习页
+    #        转入后台）。取不到有效内容时自动退回下面的独立小窗。false = 一律开小窗。
+    background_fetch: true
+    search_window_width: 460      # 退路小窗尺寸（像素）；会尽量缩小并最小化，不挡主窗口
+    search_window_height: 360
+    # 搜索额度保护：双源核对一道题最多耗 4 次搜索（两源 × 主查询 + 兜底）。
+    # 剩余额度低于此值时，本题退化为单源，把额度留给后面的题。0 = 关闭。
+    quota_reserve: 8
   # 大模型答题：AI 读懂题直接推理作答，不依赖搜网页（OpenAI 兼容接口，填任一家 Key 即可）
   #   DeepSeek : https://api.deepseek.com/v1 + deepseek-flash（V4.1-Flash）/ deepseek-v4-pro
   #   Kimi     : https://api.moonshot.cn/v1 + kimi-k2.6 / kimi-k3（K3 需 reasoning_effort: low）
   #   Ollama   : http://localhost:11434/v1   + qwen2.5:7b（api_key 随便填）
   # 图形界面填写：双击 SetDeepSeekKey.bat（或 py tools/set_key_gui.py）
+  #   保存时自动把 Key 加密成 dpapi:…（Windows DPAPI，绑定当前用户与本机），读取时自动解密。
   llm:
     enabled: false                # 填好 api_key 后改 true 才生效
     base_url: https://api.deepseek.com/v1
-    api_key: ""                   # 或设环境变量 DEEPSEEK_API_KEY / MOONSHOT_API_KEY
+    api_key: ""                   # 用 SetDeepSeekKey.bat 保存会自动加密；手填明文也可以。
+                                   # 或设环境变量 DEEPSEEK_API_KEY / MOONSHOT_API_KEY / OPENAI_API_KEY
     model: deepseek-flash
     reasoning_effort: ""          # 仅推理模型需要（如 kimi-k3 填 low）；普通模型留空
     max_calls: 200                # 单次运行最多调用次数（防刷爆额度）

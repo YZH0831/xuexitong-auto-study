@@ -95,15 +95,35 @@ def current_page_number(page):
 
 
 def advance_page(page, log):
-    """点一次"下一页"，成功返回 True。"""
-    for sel in NEXT_SELECTORS:
+    """点一次"下一页"，成功返回 True。
+
+    阅读器不一定在主框架里（insertreadV2 会嵌在自己的 iframe / 新标签页里），
+    所以优先点上次识别出的阅读器帧，其次点地址像阅读器的帧，最后用键盘兜底。
+    """
+    frames = []
+    cached = _DOC_FRAME.get("frame")
+    if cached is not None:
+        frames.append(cached)
+    for f in page.frames:
+        if f is cached:
+            continue
         try:
-            el = page.query_selector(sel)
-            if el is not None and el.is_visible():
-                el.click(timeout=3000)
-                return True
+            u = (f.url or "").lower()
         except Exception:  # noqa: BLE001
             continue
+        if any(k in u for k in ("read", "pdf", "document", "office")):
+            frames.append(f)
+    if page.main_frame not in frames:
+        frames.append(page.main_frame)
+    for f in frames:
+        for sel in NEXT_SELECTORS:
+            try:
+                el = f.query_selector(sel)
+                if el is not None and el.is_visible():
+                    el.click(timeout=3000)
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
     # 键盘兜底
     try:
         page.keyboard.press("ArrowRight")

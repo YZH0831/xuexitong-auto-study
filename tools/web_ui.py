@@ -18,8 +18,14 @@ import threading
 import time
 import urllib.request
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover - 仅极端缺依赖环境触发
+    yaml = None
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = ROOT / "tools"
@@ -133,6 +139,8 @@ def focus_window() -> bool:
         @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         def _each(hwnd, _):
             nonlocal found
+            if not u.IsWindowVisible(hwnd):
+                return True
             n = u.GetWindowTextLengthW(hwnd)
             if n:
                 buf = ctypes.create_unicode_buffer(n + 1)
@@ -145,9 +153,13 @@ def focus_window() -> bool:
         u.EnumWindows(_each, 0)
         if not found:
             found = u.FindWindowW(None, WINDOW_TITLE)
-        if not found:
+        if not found or not u.IsWindowVisible(found):
             return False
-        u.ShowWindow(found, 9)
+        # 仅在最小化时恢复，避免把已最大化的窗口还原成普通大小
+        if u.IsIconic(found):
+            u.ShowWindow(found, 9)
+        else:
+            u.ShowWindow(found, 5)
         u.SetForegroundWindow(found)
         try:
             u.SwitchToThisWindow(found, True)
@@ -240,16 +252,24 @@ def open_app_window(url: str, wait_s: float = 0.0, allow_launch: bool = True) ->
 
 
 def find_running() -> int:
-    """已有同项目控制台在跑就返回端口（按项目根目录校验，避免认错其它项目）。"""
+    """已有同项目控制台在跑就返回端口（并行探测各端口，避免顺序超时拖慢启动）。"""
     me = str(ROOT).lower()
-    for port in range(8765, 8785):  # 与 pick_port() / safe_console_url() 保持一致
+
+    def _probe(port: int) -> int:
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=0.3) as r:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=0.35) as r:
                 d = json.loads(r.read().decode("utf-8"))
                 if d.get("app") == APP_TAG and str(d.get("root", "")).lower() == me:
                     return port
         except Exception:  # noqa: BLE001
-            continue
+            pass
+        return 0
+
+    ports = range(8765, 8785)  # 与 pick_port() / safe_console_url() 保持一致
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        for port in pool.map(_probe, ports):
+            if port:
+                return port
     return 0
 
 
@@ -335,9 +355,16 @@ CMD_LABEL = {
 }
 
 
+def _mtime(p: Path) -> float:
+    try:
+        return p.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def newest_run_log() -> Path | None:
-    fs = glob.glob(str(LOGS / "run_*.log"))
-    return max((Path(f) for f in fs), key=lambda p: p.stat().st_mtime) if fs else None
+    fs = [Path(f) for f in glob.glob(str(LOGS / "run_*.log"))]
+    return max(fs, key=_mtime) if fs else None
 
 
 def tail_text(path: Path | None, n: int = 240) -> list[str]:
@@ -357,7 +384,8 @@ def external_active() -> bool:
     if ours_alive:
         return False
     p = newest_run_log()
-    return bool(p) and (time.time() - p.stat().st_mtime) < 150
+    mt = _mtime(p) if p else 0.0
+    return bool(mt) and (time.time() - mt) < 150
 
 
 def parse_progress(lines: list[str]) -> dict:
@@ -372,9 +400,9 @@ def parse_progress(lines: list[str]) -> dict:
 
 def version() -> str:
     try:
-        return (ROOT / "VERSION").read_text(encoding="utf-8").strip() or "1.2.5"
+        return (ROOT / "VERSION").read_text(encoding="utf-8").strip() or "1.3.1"
     except OSError:
-        return "1.1.3"
+        return "1.3.1"
 
 
 def status_payload() -> dict:
@@ -396,7 +424,7 @@ def status_payload() -> dict:
         "external": external_active(),
         "version": version(),
         "log_file": log.name if log else "",
-        "log_mtime": log.stat().st_mtime if log else 0,
+        "log_mtime": _mtime(log) if log else 0,
         "progress": parse_progress(lines),
         "port": SERVER.server_address[1] if SERVER else 0,
     }
@@ -440,6 +468,11 @@ def start_job(cmd: str, force: bool = False, select: str = "", lessons: str = ""
         except OSError as e:
             fh.close()
             return False, f"启动失败：{e}"
+        finally:
+            try:
+                fh.close()  # 子进程已继承句柄，父进程关闭避免文件长期被锁
+            except OSError:
+                pass
         with LOCK:
             PROC, PROC_CMD, PROC_START = p, cmd, time.time()
     return True, f"已启动：{CMD_LABEL[cmd]}"
@@ -635,7 +668,8 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or 0)
             if n <= 0 or n > 2_000_000:
                 return {}
-            return json.loads(self.rfile.read(n).decode("utf-8"))
+            parsed = json.loads(self.rfile.read(n).decode("utf-8"))
+            return parsed if isinstance(parsed, dict) else {}
         except (ValueError, UnicodeDecodeError):
             return {}
 
@@ -749,6 +783,15 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(text, str):
                 self._json({"ok": False, "message": "内容为空"}, 400)
                 return
+            if yaml is not None:
+                try:
+                    parsed = yaml.safe_load(text)
+                except yaml.YAMLError as e:
+                    self._json({"ok": False, "message": f"YAML 语法有误，未保存：{e}"}, 400)
+                    return
+                if not isinstance(parsed, dict):
+                    self._json({"ok": False, "message": "配置顶层必须是键值对（YAML 字典），未保存"}, 400)
+                    return
             try:
                 if CONFIG.exists() and not (ROOT / "config.yaml.webbak").exists():
                     (ROOT / "config.yaml.webbak").write_bytes(CONFIG.read_bytes())

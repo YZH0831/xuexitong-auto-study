@@ -172,48 +172,14 @@ class LLMAnswer:
 
     def _recheck(self, stem, options, qtype):
         """换独立复核视角再唤起一次 DeepSeek（不复用第一次的 prompt 上下文）。"""
-        self.rechecks += 1
         ok, why = self.available()
         if not ok:
             return None, 0.0, why
-        # 复核同样是一次真实 HTTP 调用，必须计入统一预算。
-        self.calls += 1
+        self.rechecks += 1
         prompt = self._build_prompt(stem, options, qtype)
-        payload = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": RECHECK_SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
-            ],
-        }
-        if self.temperature is not None:
-            payload["temperature"] = self.temperature
-        if self.reasoning_effort:
-            payload["reasoning_effort"] = self.reasoning_effort
-        body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.base_url}/chat/completions", data=body,
-            headers={"Content-Type": "application/json",
-                     "Authorization": f"Bearer {self.api_key}"}, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            raw = data["choices"][0]["message"]["content"]
-        except urllib.error.HTTPError as exc:
-            detail = ""
-            try:
-                detail = exc.read().decode("utf-8", errors="replace")[:200]
-            except Exception:  # noqa: BLE001
-                pass
-            self.last_error = self._explain_http(exc.code, detail)
-            if exc.code in (401, 402, 403):
-                self.fatal = self.last_error
-            self.log.warning(f"  二次复核调用失败：{self.last_error}")
-            return None, 0.0, self.last_error
-        except Exception as exc:  # noqa: BLE001
-            self.last_error = self._explain_conn(exc)
-            self.log.warning(f"  二次复核调用失败：{self.last_error}")
-            return None, 0.0, self.last_error
+        raw, err = self._request_chat(RECHECK_SYSTEM_PROMPT, prompt, tag="二次复核")
+        if err:
+            return None, 0.0, err
         ans, conf, reason = self._parse(raw, options, qtype)
         if ans:
             self.hits += 1
@@ -244,12 +210,13 @@ class LLMAnswer:
         lines.append("请只输出 JSON。")
         return "\n".join(lines)
 
-    def _chat(self, prompt):
+    def _request_chat(self, system_prompt, prompt, tag="大模型"):
+        """统一 OpenAI 兼容 /chat/completions 请求，供首次作答与二次复核复用。"""
         self.calls += 1
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt},
             ],
         }
@@ -268,7 +235,13 @@ class LLMAnswer:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return data["choices"][0]["message"]["content"]
+            choices = data.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                self.last_error = "响应缺少 choices 字段"
+                self.log.warning(f"  {tag}调用失败：{self.last_error}")
+                return "", self.last_error
+            content = ((choices[0].get("message") or {}).get("content")) or ""
+            return content, ""
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
@@ -276,16 +249,22 @@ class LLMAnswer:
             except Exception:  # noqa: BLE001
                 pass
             self.last_error = self._explain_http(exc.code, detail)
-            self.log.warning(f"  大模型调用失败：{self.last_error}｜原始响应：{detail[:120]}")
+            self.log.warning(f"  {tag}调用失败：{self.last_error}｜原始响应：{detail[:120]}")
             # 余额不足 / Key 无效 / 无权限：后面每道题都会同样失败，直接熔断，别再白撞
             if exc.code in (401, 402, 403):
                 self.fatal = self.last_error
-                self.log.warning("  已熔断：本轮剩余题目不再调用大模型，改走题库+搜题。"
-                                 "（按 K 修好 Key/充值后重跑）")
+                if tag == "大模型":
+                    self.log.warning("  已熔断：本轮剩余题目不再调用大模型，改走题库+搜题。"
+                                     "（按 K 修好 Key/充值后重跑）")
+            return "", self.last_error
         except Exception as exc:  # noqa: BLE001
             self.last_error = self._explain_conn(exc)
-            self.log.warning(f"  大模型调用失败：{self.last_error}｜{str(exc)[:90]}")
-        return ""
+            self.log.warning(f"  {tag}调用失败：{self.last_error}｜{str(exc)[:90]}")
+            return "", self.last_error
+
+    def _chat(self, prompt):
+        raw, _ = self._request_chat(SYSTEM_PROMPT, prompt, tag="大模型")
+        return raw
 
     @staticmethod
     def _explain_http(code, detail):
@@ -319,6 +298,7 @@ class LLMAnswer:
         if not raw:
             return None, 0.0, ""
         txt = str(raw).strip()
+        txt = re.sub(r"<think>[\s\S]*?</think>", "", txt, flags=re.I).strip()
         txt = re.sub(r"^```(?:json)?|```$", "", txt, flags=re.M).strip()
         obj = None
         try:

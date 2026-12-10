@@ -93,10 +93,13 @@ class Report:
         for row in self.rows:
             groups.setdefault(row["group"], []).append(row)
         for group, rows in groups.items():
+            g_cell = str(group).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
             for row in rows:
+                t_cell = str(row["title"][:60]).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+                n_cell = str(row["note"][:60]).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
                 md.append(
-                    f"| {group} | {row['title'][:60]} | {STATUS_ICON.get(row['status'], '')} "
-                    f"{row['status_label']} | {row['note'][:60]} | {row['time']} |"
+                    f"| {g_cell} | {t_cell} | {STATUS_ICON.get(row['status'], '')} "
+                    f"{row['status_label']} | {n_cell} | {row['time']} |"
                 )
         md += [
             "",

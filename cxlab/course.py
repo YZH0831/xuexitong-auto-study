@@ -421,6 +421,53 @@ def match_courses_in_order(cards, tokens):
     return chosen
 
 
+def dedup_courses(cards, log=None):
+    """同名课程去重。
+
+    真机踩坑（12-10）：平台首页把同一门课画成两张卡片（一张带开课日期、一张没有），
+    而 _collect_courses 只按 (course_id, clazzid) 去重，id 缺失或不同的那张会漏网，
+    结果同一门课在一轮里被跑两遍、报告里出现两条同名记录。
+
+    规则：课程名相同，且两张卡片的 (course_id, clazzid) 相同或其中一张为空 → 视为重复，
+    保留 id 更完整的那张；两张都有 id 且不同 → 可能是不同班级，都保留并告警，不静默丢。
+    """
+    out, by_name = [], {}
+    for c in cards:
+        name = (c.get("name") or "").strip()
+        if not name:
+            out.append(c)
+            continue
+        ids = (str(c.get("course_id") or ""), str(c.get("clazzid") or ""))
+        kept = by_name.get(name)
+        if kept is None:
+            by_name[name] = c
+            out.append(c)
+            continue
+        kept_ids = (str(kept.get("course_id") or ""), str(kept.get("clazzid") or ""))
+        if ids == kept_ids or not any(ids):
+            if log:
+                log.warning(f"  课程列表去重：「{name}」重复卡片"
+                            f"（courseId={ids[0] or '无'} clazzid={ids[1] or '无'}）→ 忽略")
+            continue
+        if not any(kept_ids):
+            # 已保留的那张没有 id，这张更完整 → 换成这张
+            if log:
+                log.warning(f"  课程列表去重：「{name}」换用 id 更完整的卡片"
+                            f"（courseId={ids[0]} clazzid={ids[1]}）")
+            for i, x in enumerate(out):
+                if x is kept:
+                    out[i] = c
+                    break
+            by_name[name] = c
+            continue
+        if log:
+            log.warning(f"  课程列表提示：「{name}」有同名但 id 不同的卡片"
+                        f"（{kept_ids[0]}/{kept_ids[1]} 与 {ids[0]}/{ids[1]}）"
+                        f"→ 都保留，可能是不同班级")
+        out.append(c)
+    return out
+
+
 def read_line(prompt, timeout_s, log, default=""):
     """带超时的控制台输入（超时返回 default）。"""
     event = threading.Event()
@@ -772,6 +819,7 @@ def list_courses(session, cfg, log, wait_s=25):
         except Exception:  # noqa: BLE001
             pass
         cards = _wait_cards(page, 15)
+    cards = dedup_courses(cards, log)
     log.info(f"课程卡片采集完成：共 {len(cards)} 门（含新加课程）")
     return cards
 
@@ -793,6 +841,7 @@ def choose_courses(session, cfg, log, cli_select=""):
             "也可以在 config 的 course.url 里直接填某门课程的学习页地址"
         )
     log.info(f"共发现 {len(cards)} 门课程，开始判定状态（平台标记 → 日期范围 → 手工覆盖）：")
+    cards = dedup_courses(cards, log)
     annotate_courses(session, cfg, log, cards)
     for c in cards:
         st = c.get("status") or "unknown"

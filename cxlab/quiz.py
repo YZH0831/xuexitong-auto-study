@@ -634,6 +634,13 @@ def fill_answer(q, answer, log):
         if want >= 2 and len(targets) < want:
             log.warning(f"  ⚠ 多选题可能漏选：答案要求 {want} 项，仅匹配到 {len(targets)} 项"
                         f"（答案：{str(answer)[:30]}）")
+        if len(targets) <= 1 and len(q.options) >= 3:
+            # 真机踩坑（12-10 13:57）：多选题只落到 1 项照样提交，还记成「已作答」。
+            # 漏选 = 部分分甚至 0 分，比留空更糟（留空至少不会被当成答对）。
+            # 这里一个选项都不点，按未作答处理（进 unknown，按 on_unknown 走人工/跳过）。
+            log.warning(f"  ✘ 多选题只匹配到 {len(targets)} 项（答案：{str(answer)[:40]}）"
+                        f"→ 不作答，避免漏选提交；本题转 unknown")
+            return False
         if len(targets) <= 1 and len(q.options) > 1:
             log.warning(f"  ⚠ 多选题只选中 1 项（答案：{str(answer)[:40]}）；"
                         f"若本题确为多选，请人工核对")

@@ -10,6 +10,7 @@ if not exist "%PY%" (
   exit /b 1
 )
 
+set "RC=0"
 set "DIRECT=0"
 if /i "%~1"=="run"   set "DIRECT=1"
 if /i "%~1"=="dry"   set "DIRECT=1"
@@ -19,7 +20,9 @@ if /i "%~1"=="pick"  set "DIRECT=1"
 if /i "%~1"=="list"  set "DIRECT=1"
 if /i "%~1"=="key"   set "DIRECT=1"
 if /i "%~1"=="tiku"  set "DIRECT=1"
-if /i "%~1"=="doctor" set "DIRECT=1"
+if /i "%~1"=="doctor"  set "DIRECT=1"
+if /i "%~1"=="relogin" set "DIRECT=1"
+if /i "%~1"=="webui"   set "DIRECT=1"
 if /i "%~1"=="run"   goto run
 if /i "%~1"=="dry"   goto dry
 if /i "%~1"=="quiz"  goto quiz
@@ -28,12 +31,14 @@ if /i "%~1"=="pick"  goto pick
 if /i "%~1"=="list"  goto list
 if /i "%~1"=="key"   goto setkey
 if /i "%~1"=="tiku"  goto settiku
-if /i "%~1"=="doctor" goto doctor
+if /i "%~1"=="doctor"  goto doctor
+if /i "%~1"=="relogin" goto relogin
+if /i "%~1"=="webui"   goto webui
 
 :menu
 set "VER="
 if exist "VERSION" set /p VER=<VERSION
-if not defined VER set "VER=1.1.3"
+if not defined VER set "VER=1.3.1"
 set "LLMSTAT="
 set "LLMTIP="
 for /f "delims=" %%S in ('"%PY%" tools\set_key_gui.py --status-line 2^>nul') do (
@@ -58,6 +63,7 @@ echo    [8] 编辑配置    ：课程、课时、拟人化、安全限制等
 echo    [9] 清除登录态  ：换账号或登录异常时用
 echo    [K] 设置大模型密钥（DeepSeek / Kimi / 本地 Ollama）
 echo    [T] 配置第三方题库（icodef / 言溪 / tikuAdapter，提高答题准确率）
+echo    [W] 图形控制台  ：打开本地 Web 控制台（推荐）
 echo    [D] 环境自检    ：依赖/浏览器/配置/网络一次查清
 echo    [0] 退出
 echo ============================================================
@@ -78,6 +84,7 @@ if "%opt%"=="8" goto cfg
 if "%opt%"=="9" goto relogin
 if /i "%opt%"=="k" goto setkey
 if /i "%opt%"=="t" goto settiku
+if /i "%opt%"=="w" goto webui
 if /i "%opt%"=="d" goto doctor
 if "%opt%"=="0" goto end
 goto menu
@@ -158,6 +165,7 @@ notepad "%CD%\config.yaml"
 goto menu
 
 :relogin
+set "RC=0"
 if exist "state\storage_state.json" (
   del /f /q "state\storage_state.json"
   echo 已清除登录态，下次运行需重新扫码。
@@ -173,7 +181,7 @@ goto menu
 echo.
 echo === 设置大模型答题密钥 ===
 echo    （关掉设置窗口后会自动回到菜单）
-call "%CD%\SetDeepSeekKey.bat"
+call "%~dp0SetDeepSeekKey.bat"
 set "RC=%ERRORLEVEL%"
 if errorlevel 1 (
   echo.
@@ -209,6 +217,12 @@ echo === 环境自检 ===
 set "RC=%ERRORLEVEL%"
 echo.
 pause
+if "%DIRECT%"=="1" exit /b %RC%
+goto menu
+
+:webui
+call "%~dp0webui.bat"
+set "RC=%ERRORLEVEL%"
 if "%DIRECT%"=="1" exit /b %RC%
 goto menu
 

@@ -19,6 +19,7 @@
 """
 import difflib
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -80,6 +81,7 @@ class QuestionBank:
         self.pool_file = Path(pool_file)
         self.entries = {}     # 归一化题干 -> {"answer","type","source"}
         self._new_records = []
+        self._purged = set()  # 被平台判错、落盘时要从池文件里删掉的题干
         self._dirty = False
         self._load()
 
@@ -214,6 +216,7 @@ class QuestionBank:
             self.entries[key] = rec
         else:
             entry.update(rec)
+        self._purged.discard(key)
         self._new_records.append({
             "stem": stem[:300],
             "answer": str(answer)[:300],
@@ -223,8 +226,33 @@ class QuestionBank:
         })
         self._dirty = True
 
+    def forget(self, stem, only_unverified=True):
+        """忘掉某题的答案：平台判错后调用，避免错答案被反复命中。
+
+        only_unverified=True 时只删未验证来源（online / llm / online_conflict），
+        已验证条目（结果页回读、第三方题库、双源一致）不动。
+        返回是否真的删掉了东西。
+        """
+        key = _norm(stem)
+        if not key:
+            return False
+        removed = False
+        entry = self.entries.get(key)
+        if entry is not None and (not only_unverified
+                                  or entry.get("source", "online") not in TRUSTED):
+            self.entries.pop(key, None)
+            removed = True
+        before = len(self._new_records)
+        self._new_records = [r for r in self._new_records
+                             if _norm(r.get("stem")) != key]
+        if len(self._new_records) != before:
+            removed = True
+        if removed:
+            self._purged.add(key)
+        return removed
+
     def save_pool(self):
-        if not self._new_records:
+        if not self._new_records and not self._purged:
             return
         self.pool_file.parent.mkdir(parents=True, exist_ok=True)
         existing = []
@@ -239,6 +267,9 @@ class QuestionBank:
                 existing = []
         # 合并 + 按题干去重（同一题保留可信度最高、其次最新的一条），
         # 否则旧错答案会因"文件里先出现"而在重启后复活。
+        if self._purged:
+            existing = [it for it in existing
+                        if isinstance(it, dict) and _norm(it.get("stem")) not in self._purged]
         merged = {}
         for item in list(existing) + list(self._new_records):
             if not isinstance(item, dict):
@@ -256,13 +287,19 @@ class QuestionBank:
             if new_rank > old_rank or (new_rank == old_rank
                                        and str(item.get("ts") or "") > str(old.get("ts") or "")):
                 merged[k] = item
-        self.pool_file.write_text(
+        tmp_path = self.pool_file.with_suffix(self.pool_file.suffix + ".tmp")
+        tmp_path.write_text(
             json.dumps(list(merged.values()), ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        os.replace(tmp_path, self.pool_file)
+        purged = len(self._purged)
         self.log.info(f"题库已沉淀 {len(self._new_records)} 条 -> {self.pool_file.name}"
                       f"（去重后共 {len(merged)} 条）")
+        if purged:
+            self.log.info(f"题库已清除 {purged} 条被平台判错的答案")
         self._new_records = []
+        self._purged = set()
         self._dirty = False
 
     @property

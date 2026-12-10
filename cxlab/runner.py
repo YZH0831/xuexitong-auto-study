@@ -912,13 +912,19 @@ class Runner:
                 log.info(f"本轮结束：仍有 {len(pending)} 个知识点未完成"
                          f"（{ '、'.join(c.title[:18] for c in pending[:6]) }…）")
 
-        if self.failed_chapters:
-            log.warning("=" * 62)
-            log.warning(f"注意：以下 {len(self.failed_chapters)} 个知识点仍未完成（平台未变绿），"
-                        f"下次运行会自动重试：")
-            for c in self.failed_chapters[:12]:
-                log.warning(f"    ✘ {c.title}")
-            log.warning("=" * 62)
+            if self.failed_chapters:
+                seen_f = set()
+                uniq_f = []
+                for c in self.failed_chapters:
+                    if c.id not in seen_f:
+                        seen_f.add(c.id)
+                        uniq_f.append(c)
+                log.warning("=" * 62)
+                log.warning(f"注意：以下 {len(uniq_f)} 个知识点仍未完成（平台未变绿），"
+                            f"下次运行会自动重试：")
+                for c in uniq_f[:12]:
+                    log.warning(f"    ✘ {c.title}")
+                log.warning("=" * 62)
 
     def _dry_run_chapters(self, chapters):
         log, cfg = self.log, self.cfg
@@ -1610,6 +1616,7 @@ class Runner:
         results = []
         total = 0
         ctype = "video"
+        filtered_out = False
 
         if jobs:
             todo = [j for j in jobs
@@ -1633,6 +1640,7 @@ class Runner:
                         continue
                 kind = job["kind"]
                 if not self._should_handle("document" if kind == "document" else "video"):
+                    filtered_out = True
                     continue
                 card, iframe = job.get("card"), job.get("iframe")
                 try:
@@ -1675,6 +1683,7 @@ class Runner:
             log.info(f"  发现 {total} 个未完成任务卡（橙色数字={ch.hint}）→ 逐卡处理")
             for idx, (_card, kind, iframe) in enumerate(items, 1):
                 if not self._should_handle("document" if kind == "document" else "video"):
+                    filtered_out = True
                     continue
                 frame = self._frame_of_iframe(page, iframe)
                 if frame is None:
@@ -1698,6 +1707,8 @@ class Runner:
                     break
 
         if not results:
+            if filtered_out:
+                return "skipped", f"被 --only={self.args.only} 过滤", ctype
             return None
         statuses = [s for s, _ in results]
         status = "failed" if "failed" in statuses else ("done" if "done" in statuses else "manual")
@@ -1915,6 +1926,7 @@ class Runner:
                         s_q, n_q = self._handle_quiz(qpage, ch)
                         if s_q != "skipped":
                             ctype, status, note = "quiz", s_q, f"{note}；另：{n_q}"
+                            quiz_done_after_jobs = True
                     else:
                         note += "；测验入口未打开答题页"
         elif (not handled_by_jobs and
@@ -2034,6 +2046,8 @@ class Runner:
                 note += "；复核：平台已标记完成"
                 if status == "failed":
                     status = "done"
+            elif hint == -1:
+                note += "；复核：平台显示橙色 0（无未完成任务点）"
             else:
                 note += f"；复核：平台仍显示 {hint} 个未完成"
                 if status == "done":

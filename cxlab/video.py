@@ -105,6 +105,36 @@ VIDEO_QUIZ_CONTINUE_CANDIDATES = (
 )
 # 从高到低探测；播放器拒绝时自动降到下一档。
 SPEED_CANDIDATES = (3.0, 2.5, 2.0, 1.75, 1.5, 1.25)
+# 播放器把倍速改回 1x 达到这么多次，就判定「这个视频不接受该倍速」：
+# 不再跟它拉锯，改按播放器的实际倍速播。
+# （12-10 真机：有个视频全程拒绝 3x，旧逻辑重设了 80 多次、每 20 次才打一条日志。）
+RATE_RESET_LIMIT = 5
+
+# 播放器自带倍速菜单：优先点它的按钮选档位。
+# 直接改 video.playbackRate 会被播放器内部逻辑改回 1x（12-10 实测重设 5 次仍被改回，
+# 两边来回拉锯）；走播放器自己的 UI，倍速由播放器维护，不会再被它自己拆台。
+# 找不到按钮时返回 absent，由旧的 playbackRate 探测兜底。
+SPEED_UI_SELECTORS = (
+    ".vjs-playback-rate",
+    "[class*='playback-rate']",
+    "[class*='playbackRate']",
+    "button[title*='倍速']",
+    "[role='button'][title*='倍速']",
+    "[aria-label*='倍速']",
+    "[class*='speedBtn']",
+    "[class*='speed-btn']",
+    "[class*='speed'] button",
+)
+SPEED_MENU_ITEM_SELECTORS = (
+    ".vjs-menu-content .vjs-menu-item",
+    ".vjs-playback-rate .vjs-menu-item",
+    ".vjs-menu-item",
+    "[class*='speed'] li",
+    "[class*='speed'] a",
+    "[class*='rate-list'] li",
+    "[class*='rateList'] li",
+)
+RATE_LABEL_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(?:x|X|倍)\s*$")
 
 PLAY_SELECTORS = [
     ".vjs-big-play-button",
@@ -345,6 +375,101 @@ def probe_playback_rate(el, max_rate=3.0):
     return 1.0
 
 
+def _visible_rate_items(frame):
+    """菜单展开后返回可见档位 [(倍速, 元素)]，只认「数字 + x/倍」的短文本。"""
+    for sel in SPEED_MENU_ITEM_SELECTORS:
+        try:
+            handles = frame.query_selector_all(sel)
+        except Exception:  # noqa: BLE001
+            continue
+        items = []
+        for h in handles:
+            try:
+                if not h.is_visible():
+                    continue
+                text = _text_of(h)
+            except Exception:  # noqa: BLE001
+                continue
+            m = RATE_LABEL_RE.match(text)
+            if m:
+                try:
+                    items.append((float(m.group(1)), h))
+                except ValueError:
+                    pass
+        if items:
+            return items
+    return []
+
+
+def set_rate_via_ui(frame, el, desired, log):
+    """点播放器自带的倍速按钮选档位，返回 (状态, 档位)。
+
+    状态：ui=已选中；disabled=按钮被禁用；no_menu=菜单打不开；
+    no_rate=菜单里没有可用档位；absent=没有倍速按钮（交给 JS 探测兜底）。
+    """
+    if frame is None:
+        return "absent", None
+    control = None
+    for sel in SPEED_UI_SELECTORS:
+        try:
+            for cand in frame.query_selector_all(sel):
+                if cand.is_visible():
+                    control = cand
+                    break
+        except Exception:  # noqa: BLE001
+            continue
+        if control is not None:
+            break
+    if control is None:
+        return "absent", None
+    try:
+        if not control.is_enabled():
+            return "disabled", None
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 展开菜单：Video.js 桌面版悬停即展开，新版/触屏要点击，两种都试。
+    items = []
+    for opener in ("hover", "click", "hover"):
+        try:
+            getattr(control, opener)(timeout=2000)
+        except Exception:  # noqa: BLE001
+            continue
+        deadline = time.time() + 1.5
+        while time.time() < deadline:
+            items = _visible_rate_items(frame)
+            if items:
+                break
+            time.sleep(0.2)
+        if items:
+            break
+    if not items:
+        try:
+            control.click(timeout=1000)   # 菜单可能还开着，收起
+        except Exception:  # noqa: BLE001
+            pass
+        return "no_menu", None
+
+    eligible = [(r, h) for r, h in items if r <= desired + 1e-6]
+    if not eligible:
+        return "no_rate", None
+    target, handle = max(eligible, key=lambda it: it[0])
+    try:
+        handle.click(timeout=2000)
+    except Exception as exc:  # noqa: BLE001
+        log.debug(f"  点击倍速档位失败: {str(exc)[:60]}")
+        return "no_rate", None
+    time.sleep(0.5)
+    try:
+        actual = float((el.evaluate(JS_STATE) or {}).get("rate") or 1.0)
+    except Exception:  # noqa: BLE001
+        actual = None
+    if actual is not None and abs(actual - target) > 0.06:
+        log.debug(f"  倍速菜单已点 {target:g}x，但播放器当前仍为 {actual:g}x")
+        return "no_rate", None
+    return "ui", target
+
+
 def _kick(el, rate, frame, log):
     """尝试开始播放：先调 play()，若仍暂停则点播放器按钮。"""
     try:
@@ -492,13 +617,41 @@ def _dump_quiz_dom(root, frame, log, dump_dir, tag):
         return ""
 
 
+def _read_verdict(root, frame):
+    """读平台在弹题里给出的判词：'wrong' / 'right' / ''（没读到）。
+
+    优先读弹题容器本身；容器拿不到文本时才退回整页文本。
+    """
+    text = ""
+    for getter in (
+        lambda: root.inner_text() if root is not None else "",
+        lambda: frame.evaluate("() => document.body ? document.body.innerText : ''"),
+    ):
+        try:
+            text = getter() or ""
+        except Exception:  # noqa: BLE001
+            text = ""
+        if text:
+            break
+    if any(m in text for m in _VERDICT_WRONG):
+        return "wrong"
+    if any(m in text for m in _VERDICT_RIGHT):
+        return "right"
+    return ""
+
+
 # 同一道弹题最多尝试几次：失败后弹题往往还挂在页面上，播放循环每 4 秒就会
 # 再撞见一次。不设上限的话，同一道题会把联网额度（默认 40 次）和大模型额度烧光。
 QUIZ_MAX_ATTEMPTS = 2
 _QUIZ_ATTEMPTS = {}
-# 选项「已选中」的 class 标记（整词比对）。刻意不含 "on"：它是太常见的子串。
+# 本轮已被平台判错的弹题（题干前 60 字）：不再自动提交，避免反复交同一个错答案。
+_WRONG_STEMS = set()
+# 平台在弹题里给出的判词（12-10 真机确认：答错会直接显示「回答错误」）
+_VERDICT_WRONG = ("回答错误", "答错", "答案错误", "回答有误")
+_VERDICT_RIGHT = ("回答正确", "答对", "答案正确")
+# 选项「已选中」的 class 标记（整词比对，需全小写）。
 _SELECTED_CLASS_TOKENS = {"selected", "checked", "active", "is-checked", "on",
-                          "is-selected", "isChecked", "is-active"}
+                          "is-selected", "ischecked", "is-active"}
 
 
 def _option_selected(opt):
@@ -592,6 +745,7 @@ def solve_video_quiz(frame, log, solver, quiz_root=None, dump_dir=None, tag=""):
             _dump_quiz_dom(root, frame, log, dump_dir, tag or "noitem")
             return False, "视频弹题没有题目项"
         solved_keys = []
+        solved_pairs = []
         for item in items:
             title_el, _ = _query_one(item, VIDEO_QUIZ_TITLE_CANDIDATES)
             title = _text_of(title_el) if title_el is not None else ""
@@ -614,9 +768,25 @@ def solve_video_quiz(frame, log, solver, quiz_root=None, dump_dir=None, tag=""):
             if len(options) == 2 and any(t in ("对", "正确", "√") for t in texts):
                 qtype = "judge"
             opts = [{"letter": chr(65 + i), "text": t} for i, t in enumerate(texts)]
+            # 诊断：真实弹题的选项数可能比选择器命中的多（12-10 真机：页面 5 个选项，
+            # 选择器只拿到 4 个 → 大模型只能在 4 个里选，答案必然错）。这里把两边数量
+            # 都打出来，对不上就导出 DOM。
+            try:
+                raw_inputs = len(root.query_selector_all(
+                    "input[type=radio], input[type=checkbox]") or [])
+            except Exception:  # noqa: BLE001
+                raw_inputs = 0
+            log.info(f"  弹题解析：{len(options)} 个选项（选择器 {opt_sel or '未命中'}，"
+                     f"容器内 input {raw_inputs} 个）")
+            if raw_inputs and raw_inputs != len(options):
+                log.warning(f"  ⚠ 选项解析可能不全：选择器命中 {len(options)} 个，"
+                            f"容器内却有 {raw_inputs} 个 input → 已导出 DOM")
+                _dump_quiz_dom(root, frame, log, dump_dir, tag or "optcount")
+            key = (title or "")[:60]
+            if key in _WRONG_STEMS:
+                return False, f"该弹题本轮已被平台判错，不再自动提交：{key[:24]}"
             # 同一道题失败过就不再反复搜：否则弹题挂在页面上，播放循环会一直重试，
             # 把联网额度（默认 40 次）和大模型额度白白烧光。
-            key = (title or "")[:60]
             tried = _QUIZ_ATTEMPTS.get(key, 0)
             if tried >= QUIZ_MAX_ATTEMPTS:
                 return False, f"该弹题已尝试 {tried} 次仍失败，不再重复搜：{key[:24]}"
@@ -625,6 +795,7 @@ def solve_video_quiz(frame, log, solver, quiz_root=None, dump_dir=None, tag=""):
             answer, _conf, _reason = solver(title, opts, qtype)
             if not answer:
                 return False, f"视频弹题未得到答案：{title[:30]}"
+            solved_pairs.append((key, title, str(answer)))
             # 联网搜题可能返回选项正文（如"以上都是"）而非字母 → 按正文反查字母
             try:
                 from .online_answer import resolve_letters
@@ -705,6 +876,27 @@ def solve_video_quiz(frame, log, solver, quiz_root=None, dump_dir=None, tag=""):
             frame.wait_for_timeout(400)
             waited += 0.4
         if not gone:
+            # 弹层没消失 = 平台没受理。12-10 真机确认：答错时平台会直接显示「回答错误」。
+            # 这里把判词读出来、导出真实 DOM（里面可能有正确答案），把该题记为
+            # 「本轮已被判错」避免下一轮再交同一个错答案，并让题库删掉这条错答。
+            verdict = _read_verdict(root, frame)
+            _dump_quiz_dom(root, frame, log, dump_dir,
+                           f"{tag or 'stuck'}_{time.strftime('%H%M%S')}")
+            on_wrong = getattr(solver, "on_wrong", None)
+            if verdict == "wrong":
+                for k, full_stem, ans in solved_pairs:
+                    _WRONG_STEMS.add(k)
+                    if callable(on_wrong):
+                        try:
+                            on_wrong(full_stem, ans)
+                        except Exception as exc:  # noqa: BLE001
+                            log.debug(f"  on_wrong 回调异常（忽略）: {str(exc)[:60]}")
+            if verdict == "wrong":
+                log.warning("  平台判定「回答错误」→ 该题本轮不再自动提交（已导出 DOM）")
+                return False, "视频弹题回答错误（平台未受理），已导出 DOM 供核对正确答案"
+            if verdict == "right":
+                log.warning("  平台判定「回答正确」但弹层仍在 → 可能还差一次「继续学习」点击")
+                return False, "视频弹题平台已判对但弹层未消失（可能需要再点继续学习）"
             return False, (f"视频弹题已提交但弹层未消失（等待 {waited:.1f} 秒，"
                            f"平台可能未受理）")
         # 答成功了就把失败计数清掉：这道题以后再出现（复习/重播）仍可正常作答，
@@ -839,7 +1031,16 @@ def build_popup_solver(session, cfg, log, llm=None):
                     ans = cres.get("answer")
                     agree = bool(cres.get("agree"))
                 elif hasattr(online, "search"):
-                    ans = online.search(session.context, stem, options, qtype)
+                    # 额度保护：弹题和章节测验共用整轮搜索额度，而真机上弹题联网几乎搜不到
+                    # 答案（13:10 那轮 17 次搜索里 16 次未找到），大模型却能答出来。
+                    # 剩余低于保留值时弹题不再联网，把额度留给章节测验。
+                    rem = online.remaining() if hasattr(online, "remaining") else None
+                    reserve = int(getattr(online, "reserve", 0) or 0)
+                    if rem is not None and reserve and rem < reserve:
+                        log.warning(f"  搜索额度紧张（剩 {rem} 次 < 保留 {reserve}）"
+                                    f"→ 弹题不再联网，把额度留给章节测验")
+                    else:
+                        ans = online.search(session.context, stem, options, qtype)
                 if ans:
                     log.info(f"  视频弹题联网作答：{stem[:24]}… → {ans}")
                     if agree:
@@ -868,6 +1069,19 @@ def build_popup_solver(session, cfg, log, llm=None):
                 log.warning(f"  视频弹题大模型异常: {str(exc)[:80]}")
         return None, 0.0, "联网搜题与大模型均未得出答案"
 
+    def _on_wrong(stem, answer):
+        """平台判错：把这条（未验证）答案从题库删掉，别让它下次又被直接命中。"""
+        if bank is None:
+            return
+        try:
+            if bank.forget(stem):
+                log.warning(f"  平台判错 → 已从题库删除该题答案"
+                            f"（{str(answer)[:16]}）：{stem[:24]}…")
+        except Exception as exc:  # noqa: BLE001
+            log.debug(f"  删除题库错答失败（忽略）: {str(exc)[:60]}")
+
+    solver.on_wrong = _on_wrong
+
     parts = []
     if bank is not None:
         parts.append("本地题库")
@@ -891,6 +1105,8 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
                       判定完成，避免 1 秒“秒过”后平台仍显示未完成。
     """
     vcfg = cfg.video
+    # 弹题尝试计数按「每个视频」计：跨视频/跨轮累计会让重试轮次一上来就放弃。
+    _QUIZ_ATTEMPTS.clear()
 
     player = find_player_frame(page, timeout_s=20)
     if player is not None:
@@ -911,17 +1127,35 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
     rate = 1.0 if force_1x else float(vcfg.speed)
     if force_rate is not None:
         rate = float(force_rate)
+    rate_via_ui = False
     if force_1x:
         log.info("  检测到平台明确限制倍速 → 本次按 1 倍速播放")
     elif rate > 1.0:
-        actual = probe_playback_rate(el, rate)
-        if actual + 0.01 < rate:
-            log.info(f"  播放器只接受 {actual:g}x（请求 {rate:g}x）→ 采用实际倍速")
-            rate = actual
+        ui_status, ui_rate = set_rate_via_ui(frame, el, rate, log)
+        if ui_status == "ui":
+            rate = float(ui_rate)
+            rate_via_ui = True
+            log.info(f"  已用播放器自带倍速键选中 {rate:g}x"
+                     f"（由播放器自己保持，不再直接改 playbackRate）")
+        elif ui_status == "absent":
+            actual = probe_playback_rate(el, rate)
+            if actual + 0.01 < rate:
+                log.info(f"  播放器只接受 {actual:g}x（请求 {rate:g}x）→ 采用实际倍速")
+                rate = actual
+            else:
+                # 探测只是「赋值后立刻读回」：有些播放器接受赋值，播放中才改回 1x。
+                # 所以这条日志不代表它真的能一直保持，播放中还要靠下面的保持/降级逻辑。
+                log.info(f"  播放器接受了 {rate:g}x → 采用 {rate:g}x"
+                         f"（播放中若被改回会重设；连续被改回 {RATE_RESET_LIMIT} 次则降为实际倍速）")
         else:
-            log.info(f"  检测到播放器可调倍速 → 采用 {rate:g}x")
+            reason = {"disabled": "倍速按钮被禁用",
+                      "no_menu": "倍速菜单打不开",
+                      "no_rate": "倍速菜单里没有可用档位"}.get(ui_status, ui_status)
+            rate = 1.0
+            log.info(f"  {reason} → 本次按 1x 播放，不强行改倍速")
     else:
         log.info(f"  播放倍速: {rate:g}x")
+    target_rate = rate      # 最初想要的倍速；被反复改回时用它说明「想要多少」
     if rule_min:
         log.info(f"  平台要求累计观看 {rule_min} 分钟")
     log.info(f"  完成线: 观看 {completion:.0%} 即视为完成")
@@ -1014,16 +1248,46 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
         # ★ 倍速保持：播放器常把 playbackRate 偷偷改回 1x（防刷课）。
         #   旧实现只在开头和弹窗时设一次，之后只读不写——日志写着「采用 3x」，
         #   实际却按 1x 播放（实测三个区间精确 1.00x）。这里发现被改回就立刻改回来。
+        #   但不能无限重设：12-10 真机上有个视频根本不让倍速，旧逻辑跟它拉锯了 80 多次
+        #   （每 20 次才打一条日志，看着像没事）。所以重设达到上限就承认「这个视频
+        #   不接受该倍速」，改按播放器的实际倍速播，不再重设。
         actual_rate = float(state.get("rate") or 1.0)
         if rate > 1.01 and actual_rate + 0.01 < rate and not state.get("paused"):
-            try:
-                got = float(el.evaluate(JS_SET_RATE, rate) or 1.0)
-                rate_resets += 1
-                if rate_resets <= 3 or rate_resets % 20 == 0:
+            if rate_resets >= RATE_RESET_LIMIT:
+                rate = max(1.0, actual_rate)
+                log.warning(f"  该视频不接受 {target_rate:g}x（已重设 {rate_resets} 次仍被改回）"
+                            f"→ 改按 {rate:g}x 播放，不再重设")
+            else:
+                got = None
+                if rate_via_ui:
+                    # 优先再走播放器自己的倍速菜单，避免和它的内部状态拉锯
+                    st, ui_rate = set_rate_via_ui(frame, el, rate, log)
+                    if st == "ui":
+                        got = float(ui_rate)
+                if got is None:
+                    try:
+                        got = float(el.evaluate(JS_SET_RATE, rate) or 1.0)
+                    except Exception as exc:  # noqa: BLE001
+                        log.debug(f"  重设倍速失败（忽略）: {str(exc)[:60]}")
+                        got = None
+                if got is None:
+                    rate = max(1.0, actual_rate)
+                    rate_resets = RATE_RESET_LIMIT
+                    log.warning(f"  播放器把倍速改回 {actual_rate:g}x，倍速按钮也设不回去"
+                                f"→ 按 {rate:g}x 播放，不再重设")
+                elif got + 0.01 < rate:
+                    rate_resets += 1
+                    if got > 1.01:
+                        rate = got
+                        log.warning(f"  播放器把倍速改回 {actual_rate:g}x → 仅接受 {got:g}x，降为 {rate:g}x"
+                                    f"（本视频第 {rate_resets}/{RATE_RESET_LIMIT} 次）")
+                    else:
+                        log.warning(f"  播放器把倍速改回 {actual_rate:g}x，重设未生效（仍为 {got:g}x，"
+                                    f"本视频第 {rate_resets}/{RATE_RESET_LIMIT} 次）")
+                else:
+                    rate_resets += 1
                     log.warning(f"  播放器把倍速改回 {actual_rate:g}x → 已重设为 {got:g}x"
-                                f"（本视频第 {rate_resets} 次）")
-            except Exception as exc:  # noqa: BLE001
-                log.debug(f"  重设倍速失败（忽略）: {str(exc)[:60]}")
+                                f"（本视频第 {rate_resets}/{RATE_RESET_LIMIT} 次）")
 
         if elapsed - last_overlay_check >= 4:
             last_overlay_check = elapsed

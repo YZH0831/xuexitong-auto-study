@@ -2,9 +2,12 @@
 chcp 936 >nul
 title 安装 / 修复运行环境
 cd /d "%~dp0"
+set "VER="
+if exist "VERSION" set /p VER=<VERSION
+if not defined VER set "VER=1.3.1"
 
 echo ============================================================
-echo                学习通自动化助手  v1.1.3  安装
+echo                学习通自动化助手  v%VER%  安装
 echo ============================================================
 echo.
 
@@ -67,7 +70,7 @@ echo 正在自检...
 .venv\Scripts\python.exe tools\doctor.py
 echo.
 echo ============================================================
-echo  安装完成。双击 start.bat 开始使用。
+echo  安装完成。双击 webui.bat 打开控制台（或 start.bat 使用命令行菜单）。
 echo  提示：本项目不下载 playwright 自带浏览器，直接用系统的 Edge。
 echo ============================================================
 pause

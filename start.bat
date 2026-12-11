@@ -1,5 +1,6 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
+set "ERRORLEVEL="
 chcp 936 >nul 2>&1
 title 学习通自动化助手
 if /i "%~1"=="--help" goto help
@@ -21,7 +22,7 @@ set "RC=0"
 if /i "%~1"=="webui" goto webui
 if not exist "%PY%" goto missing
 "%PY%" -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>&1
-if errorlevel 1 goto missing
+if not "%ERRORLEVEL%"=="0" goto missing
 if "%DIRECT%"=="0" goto menu
 
 if /i "%~1"=="run"   goto run
@@ -41,7 +42,8 @@ goto done
 :menu
 set "VER="
 if exist "VERSION" set /p VER=<VERSION
-if not defined VER set "VER=1.3.4"
+if not defined VER for /f %%V in ('%PY% -c "from cxlab.version import __version__; print(__version__)" 2^>nul') do set "VER=%%V"
+if not defined VER set "VER=?"
 set "LLMSTAT="
 set "LLMTIP="
 for /f "delims=" %%S in ('"%PY%" tools\set_key_gui.py --status-line 2^>nul') do (
@@ -152,7 +154,12 @@ goto menu
 set "RC=0"
 if exist "state\storage_state.json" (
   del /f /q "state\storage_state.json"
-  echo 已清除登录态，下次运行需重新扫码。
+  if exist "state\storage_state.json" (
+    echo [错误] 无法清除登录态，请关闭正在使用它的进程后重试。
+    set "RC=1"
+  ) else (
+    echo 已清除登录态，下次运行需重新扫码。
+  )
 ) else (
   echo 当前没有已保存的登录态。
 )
@@ -200,7 +207,11 @@ goto command_done
 
 :webui
 if "%DIRECT%"=="1" (
-  call "webui.bat" --open
+  if /i "%~2"=="--no-browser" (
+    call "webui.bat" --no-browser
+  ) else (
+    call "webui.bat" --open
+  )
 ) else (
   call "webui.bat"
 )
@@ -227,7 +238,7 @@ endlocal & exit /b %RC%
 echo 用法：start.bat [命令]
 echo   menu         打开交互菜单
 echo   doctor       运行环境自检
-echo   webui        打开本地控制台
+echo   webui        打开本地控制台（可加 --no-browser）
 echo   dry          试运行
 echo   run          正式运行
 echo   video / quiz 只执行对应任务

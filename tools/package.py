@@ -11,6 +11,7 @@
 - zip 内是单层目录 `chaoxing-auto-study-v<版本>/`，解压即用。
 """
 import argparse
+import os
 import subprocess
 import sys
 import zipfile
@@ -26,12 +27,16 @@ NAME = "chaoxing-auto-study"
 
 # 目录白名单（整目录递归收）
 INCLUDE_DIRS = ["cxlab", "tools", "tests", "docs", ".githooks", ".github"]
+# 启动所需文件在工作区新增后也要能打包，避免把同目录的本地文件一起收进来。
+REQUIRED_FILES = [
+    "cxlab/__init__.py", "cxlab/run_activity.py", "main.py", "requirements.txt", "config.example.yaml",
+    "tools/create_desktop_shortcut.py", "tools/windows_console_window.py", "VERSION",
+]
 # 文件白名单
-INCLUDE_FILES = [
-    "main.py", "requirements.txt", "config.example.yaml",
+INCLUDE_FILES = REQUIRED_FILES + [
     "setup.bat", "start.bat", "webui.bat", "SetDeepSeekKey.bat", "SetTiku.bat",
     "run.bat", "run_dry.bat", "publish.bat", "setup.sh", "start.sh",
-    "README.md", "CHANGELOG.md", "LICENSE", "VERSION", ".gitignore",
+    "README.md", "CHANGELOG.md", "LICENSE", ".gitignore",
     "data/font_map_table.json", "data/answers.json",
 ]
 # 永远排除
@@ -96,13 +101,16 @@ def main():
 
     print("① 密钥扫描 …")
     r = subprocess.run([sys.executable, str(ROOT / "tools" / "check_secrets.py")],
-                       cwd=ROOT, capture_output=True, text=True)
+                       cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace",
+                       env={**os.environ, "PYTHONIOENCODING": "utf-8"})
     print("   " + (r.stdout or r.stderr).strip().splitlines()[-1] if (r.stdout or r.stderr) else "")
     if r.returncode != 0:
         print(r.stdout)
         print("✘ 扫描未通过，已终止打包。")
         return 1
 
+    if not args.list:
+        (ROOT / "VERSION").write_bytes(f"{__version__}\n".encode("utf-8"))
     files = collect()
     print(f"② 收集文件：{len(files)} 个")
     if args.list:
@@ -119,16 +127,10 @@ def main():
             rel = p.relative_to(ROOT).as_posix()
             z.write(p, f"{top}/{rel}")
             total += p.stat().st_size
-    # 版本文件也塞进去，方便解压后核对
-    (ROOT / "VERSION").write_text(f"{__version__}\n", encoding="utf-8")
-
     # 自检：分发包必须完整可运行（曾因 "_" 排除规则漏掉全部 __init__.py）
     with zipfile.ZipFile(out) as z:
         names = z.namelist()
-        missing = []
-        for text in ("cxlab/__init__.py", "main.py", "requirements.txt", "config.example.yaml"):
-            if not any(n.endswith("/" + text) for n in names):
-                missing.append(text)
+        missing = [path for path in REQUIRED_FILES if f"{top}/{path}" not in names]
         # 私人笔记绝不能进包（曾因 rglob 绕过 .gitignore 而泄露开发日志）
         leaked = [n for n in names if ".local." in n or "DEVLOG" in n]
     if missing:

@@ -16,13 +16,15 @@ import math
 import os
 import re
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import webbrowser
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from enum import Enum, auto
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -80,6 +82,9 @@ CONSOLE_LOG = LOGS / "webui_console.log"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from cxlab.run_activity import CONSOLE_OWNER_ENV, ActiveRun, active_runs
+from cxlab.version import __version__
+
 LOCK = threading.Lock()
 START_LOCK = threading.Lock()   # 串行化 /api/run，防止连点同时起两个刷课进程
 FETCH_LOCK = threading.Lock()
@@ -87,6 +92,7 @@ CONFIG_LOCK = threading.Lock()
 PROC: subprocess.Popen | None = None
 PROC_CMD = ""
 PROC_START = 0.0
+CONSOLE_OWNER = uuid.uuid4().hex
 SERVER: ThreadingHTTPServer | None = None
 LAST_HIT = time.time()
 APP_TAG = "cx-console"
@@ -107,7 +113,7 @@ def fix_stdio():
         return
     try:
         LOGS.mkdir(exist_ok=True)
-        f = open(LOGS / "webui_boot.log", "a", encoding="utf-8", errors="replace")
+        f = open(LOGS / "webui_boot.log", "a", buffering=1, encoding="utf-8", errors="replace")
     except OSError:
         class _Null:
             def write(self, *a):
@@ -134,131 +140,66 @@ def edge_path() -> Path | None:
     return None
 
 
-def focus_window() -> bool:
-    """已有应用窗口就唤到前台，而不是再开一个。"""
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        u = ctypes.windll.user32
-        found = None
-
-        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        def _each(hwnd, _):
-            nonlocal found
-            if not u.IsWindowVisible(hwnd):
-                return True
-            # The taskbar can keep a visible, same-titled Explorer proxy after Edge closes.
-            window_class = ctypes.create_unicode_buffer(64)
-            u.GetClassNameW(hwnd, window_class, len(window_class))
-            if window_class.value != "Chrome_WidgetWin_1":
-                return True
-            n = u.GetWindowTextLengthW(hwnd)
-            if n:
-                buf = ctypes.create_unicode_buffer(n + 1)
-                u.GetWindowTextW(hwnd, buf, n + 1)
-                if WINDOW_TITLE in buf.value:
-                    found = hwnd
-                    return False
-            return True
-
-        u.EnumWindows(_each, 0)
-        if not found or not u.IsWindowVisible(found):
-            return False
-        # 仅在最小化时恢复，避免把已最大化的窗口还原成普通大小
-        if u.IsIconic(found):
-            u.ShowWindow(found, 9)
-        else:
-            u.ShowWindow(found, 5)
-        u.SetForegroundWindow(found)
-        try:
-            u.SwitchToThisWindow(found, True)
-        except Exception:  # noqa: BLE001
-            pass
-        return True
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def wait_for_window(timeout: float = 4.0) -> bool:
-    """等首个实例把窗口拉起来：服务端口先就绪，窗口要晚一点才出现。"""
-    end = time.time() + timeout
-    while time.time() < end:
-        if focus_window():
-            return True
-        time.sleep(0.15)
-    return False
-
-
 _LOCAL_URL_RE = re.compile(r"^http://127\.0\.0\.1:(\d{2,5})$")
-_APP_LAUNCH_LOCK = threading.Lock()
-_LAST_APP_LAUNCH = 0.0
-_APP_DEBOUNCE_S = 2.0
+
+
+class WindowState(Enum):
+    UNAVAILABLE = auto()
+    AVAILABLE = auto()
+    FOREGROUND = auto()
 
 
 def safe_console_url(url: str) -> str:
-    """只接受本控制台自己的 127.0.0.1 地址，杜绝把浏览器导向任何外部页面。"""
-    u = (url or "").strip()
-    m = _LOCAL_URL_RE.fullmatch(u)
-    if not m:
-        return ""
-    port = int(m.group(1))
-    return u if port in CONSOLE_PORTS else ""
+    """只接受控制台的本地地址。"""
+    address = (url or "").strip()
+    match = _LOCAL_URL_RE.fullmatch(address)
+    return address if match and int(match.group(1)) in CONSOLE_PORTS else ""
 
 
-def open_app_window(url: str, wait_s: float = 0.0, allow_launch: bool = True) -> bool:
-    """打开（或聚焦）控制台窗口。
-
-    ★ 2026-11-28 加固「连点 bat 弹出浏览器里的学习通」：
-      1. 地址必须是 127.0.0.1:8765-8784，否则一律不开浏览器；
-      2. 抢锁失败的实例只允许聚焦已有窗口（allow_launch=False），绝不自行
-         启动 Edge —— 首个实例自己会开窗，连点不会再冒出第二个浏览器；
-      3. 删掉 webbrowser.open 兜底：默认浏览器会恢复上次会话（学习通）；
-      4. 2 秒内的重复开窗请求直接忽略，挡住同一 Edge profile 连发两次。
-    """
-    global _LAST_APP_LAUNCH
-    u = safe_console_url(url)
-    if not u:
+def open_app_window(url: str) -> WindowState:
+    """显示此项目的 Edge 控制台。由持有启动锁的调用方使用。"""
+    address = safe_console_url(url)
+    if not address:
         print(f"拒绝打开浏览器：目标不是合法的控制台地址 {url!r}")
-        return False
-    if wait_s and wait_for_window(wait_s):
-        return True
-    if focus_window():
-        return True
-    if not allow_launch:
-        return False
-    with _APP_LAUNCH_LOCK:
-        now = time.time()
-        if now - _LAST_APP_LAUNCH < _APP_DEBOUNCE_S:
-            return False
-        _LAST_APP_LAUNCH = now
-    exe = edge_path()
-    if exe:
-        # ★ 2026-11-29 根治：控制台用【独立 user-data-dir】，与日常 Edge 彻底隔离。
-        #   之前不带该参数时，若用户日常 Edge 正开着（里面是学习通标签），
-        #   `msedge --app=<本地URL>` 会被转发给已有 Edge 主进程，对方把自己的
-        #   窗口（含学习通）带到前台 —— 表现就是「连点 bat 弹出浏览器里的学习通」。
-        #   独立 profile 后：控制台是独立进程，会话恢复只作用于它自己，
-        #   且里面永远只有本地控制台页，不可能出现学习通。
+        return WindowState.UNAVAILABLE
+    from tools.windows_console_window import ConsoleWindows
+
+    try:
+        windows = ConsoleWindows()
         profile = LOGS / "edge-profile"
-        try:
-            profile.mkdir(parents=True, exist_ok=True)
-            subprocess.Popen([
-                str(exe),
-                f"--user-data-dir={profile}",
-                f"--app={u}",
-                "--window-size=1460,960",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-session-crashed-bubble",
-                "--hide-crash-restore-bubble",
-            ])
-            print(f"已用独立 profile 打开控制台: {profile}")
-            return True
-        except OSError as exc:
-            print(f"Edge 启动失败：{exc}")
-    # 不再调用 webbrowser.open：默认浏览器可能恢复上次会话，表现为"自动弹出学习通"
-    return False
+        window = windows.find(profile, WINDOW_TITLE)
+        if not window and _start_edge(address, profile):
+            deadline = time.monotonic() + 6.0
+            while not window and time.monotonic() < deadline:
+                time.sleep(0.15)
+                window = windows.find(profile, WINDOW_TITLE)
+        if not window:
+            return WindowState.UNAVAILABLE
+        return WindowState.FOREGROUND if windows.activate(window) else WindowState.AVAILABLE
+    except (AttributeError, OSError) as exc:
+        print(f"无法显示 Edge 控制台：{exc}")
+        return WindowState.UNAVAILABLE
+
+
+def _start_edge(url: str, profile: Path) -> bool:
+    """用独立配置启动 Edge，保留日常浏览器会话。"""
+    exe = edge_path()
+    if not exe:
+        print("未找到 Microsoft Edge。")
+        return False
+    profile.mkdir(parents=True, exist_ok=True)
+    subprocess.Popen([
+        str(exe),
+        f"--user-data-dir={profile}",
+        f"--app={url}",
+        "--window-size=1460,960",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-session-crashed-bubble",
+        "--hide-crash-restore-bubble",
+    ])
+    print(f"已请求 Edge 打开控制台：{url}")
+    return True
 
 
 def find_running() -> int:
@@ -340,30 +281,68 @@ def wait_running_port(timeout: float = 8.0, process: subprocess.Popen | None = N
         time.sleep(0.2)
 
 
-def launch_console(no_browser: bool) -> int:
-    """供批处理同步调用，确认本地服务和窗口就绪后再返回。"""
+def launch_console(no_browser: bool, *, reuse_only: bool = False, report=print) -> int:
+    """确认本地服务和所需窗口就绪后再返回。"""
+    if os.name != "nt":
+        report("控制台窗口启动器仅支持 Windows。")
+        return 1
     import msvcrt
 
     try:
         if not HTML.is_file():
-            print(f"[错误] 控制台页面缺失：{HTML}")
+            report(f"[错误] 控制台页面缺失：{HTML}")
             return 1
         LOGS.mkdir(exist_ok=True)
         with (LOGS / "webui_launch.lock").open("a+b") as lock:
             try:
                 msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
             except OSError:
-                print("[错误] 另一个控制台入口仍在启动，请稍后重试。")
+                report("[错误] 另一个控制台入口仍在启动，请稍后重试。")
                 return 1
-            return launch_locked(no_browser)
+            return launch_locked(no_browser, reuse_only=reuse_only, report=report)
     except OSError as exc:
-        print(f"[错误] 无法启动控制台：{exc}")
+        report(f"[错误] 无法启动控制台：{exc}")
         return 1
 
 
-def launch_locked(no_browser: bool) -> int:
-    port = find_running()
+def launch_desktop() -> int:
+    """由桌面快捷方式通过 pythonw.exe 调用。"""
+    if os.name != "nt":
+        print("桌面入口仅支持 Windows。", file=sys.stderr)
+        return 1
+    import ctypes
+    import traceback
+
+    fix_stdio()
+    notices = []
+
+    def report(message: str):
+        print(message)
+        notices.append(message)
+
+    try:
+        code = launch_console(no_browser=False, report=report)
+    except Exception:
+        traceback.print_exc()
+        code = 1
+    if code or notices:
+        message = "\n".join(notices) or "无法打开本地控制台。"
+        if code:
+            message += (
+                f"\n\n启动日志：{LOGS / 'webui_boot.log'}\n"
+                "也可以在项目目录运行 webui.bat 查看启动错误。"
+            )
+        flags = 0x10000 | (0x10 if code else 0x40)  # MB_SETFOREGROUND | MB_ICONERROR/MB_ICONINFORMATION
+        ctypes.windll.user32.MessageBoxW(None, message, WINDOW_TITLE, flags)
+    return code
+
+
+def launch_locked(no_browser: bool, *, reuse_only: bool = False, report=print) -> int:
+    port = wait_running_port() if reuse_only else find_running()
     boot_log = LOGS / "webui_boot.log"
+    if reuse_only and not port:
+        report("[错误] 已有控制台服务尚未就绪，请稍后重试。")
+        return 1
     if not port:
         with boot_log.open("ab") as log:
             process = subprocess.Popen(
@@ -375,19 +354,20 @@ def launch_locked(no_browser: bool) -> int:
         if not port:
             rc = process.poll()
             detail = "等待本地服务超时" if rc is None else f"后台进程退出，退出码 {rc}"
-            print(f"[错误] {detail}。启动日志：{boot_log}")
+            report(f"[错误] {detail}。")
             return 1
 
     url = f"http://127.0.0.1:{port}"
     if no_browser:
         print(f"控制台地址：{url}")
         return 0
-    if focus_window():
-        return 0
-    if open_app_window(url) and wait_for_window(6.0):
-        return 0
-    print(f"[错误] Edge 控制台窗口未就绪。可手动打开：{url}")
-    return 1
+    window = open_app_window(url)
+    if window is WindowState.UNAVAILABLE:
+        report(f"[错误] Edge 控制台窗口未就绪。可手动打开：{url}")
+        return 1
+    if window is WindowState.AVAILABLE:
+        report("Edge 控制台已打开。请从任务栏切换到该窗口。")
+    return 0
 
 
 def idle_watchdog():
@@ -427,9 +407,21 @@ def _mtime(p: Path) -> float:
         return 0.0
 
 
+LOG_SELECTION_LOCK = threading.Lock()
+LOG_SELECTION: tuple[Path | None, float, Path | None] = (None, 0.0, None)
+
+
 def newest_run_log() -> Path | None:
-    fs = [Path(f) for f in glob.glob(str(LOGS / "run_*.log"))]
-    return max(fs, key=_mtime) if fs else None
+    global LOG_SELECTION
+    with LOG_SELECTION_LOCK:
+        directory, expires, latest = LOG_SELECTION
+        if directory == LOGS and time.monotonic() < expires and (latest is None or _mtime(latest)):
+            return latest
+        files = (Path(path) for path in glob.glob(str(LOGS / "run_*.log")))
+        latest = max(files, key=_mtime, default=None)
+        # 状态和日志请求会在同一轮并发抵达。活动任务直接使用登记的日志。
+        LOG_SELECTION = LOGS, time.monotonic() + 1.0, latest
+        return latest
 
 
 def tail_text(path: Path | None, n: int = 240) -> list[str]:
@@ -455,15 +447,87 @@ def tail_text(path: Path | None, n: int = 240) -> list[str]:
         return []
 
 
-def external_active() -> bool:
-    """最近 150 秒内有刷课日志写入，且不是本服务启动的进程。"""
-    with LOCK:
-        ours_alive = PROC is not None and PROC.poll() is None
-    if ours_alive:
-        return False
-    p = newest_run_log()
-    mt = _mtime(p) if p else 0.0
-    return bool(mt) and (time.time() - mt) < 150
+LOG_TAIL_LOCK = threading.Lock()
+LOG_TAILS = {}
+LOG_VIEW_LINES = 260
+
+
+def _file_state(path: Path) -> tuple[int, ...]:
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _log_tail_snapshot(path: Path | None, n: int) -> tuple[tuple | None, list[str]]:
+    """返回可比较的文件状态和尾部行。读取过程中发生变化时暂不缓存。"""
+    if path is None or n <= 0:
+        return (), []
+    with LOG_TAIL_LOCK:
+        try:
+            state = _file_state(path)
+        except FileNotFoundError:
+            LOG_TAILS.pop(path, None)
+            return (), []
+        except OSError:
+            return None, []
+        cached = LOG_TAILS.get(path)
+        if cached is not None:
+            cached_state, cached_count, lines = cached
+            if cached_state == state and cached_count >= n:
+                return (path, *state), lines[-n:]
+        # 状态和日志接口可以复用同一次读取，日志写入时由文件状态自动失效。
+        count = max(n, LOG_VIEW_LINES)
+        lines = tail_text(path, count)
+        try:
+            stable = _file_state(path) == state
+        except OSError:
+            stable = False
+        if stable and (lines or state[2] == 0):
+            LOG_TAILS[path] = state, count, lines
+            if len(LOG_TAILS) > 4:
+                LOG_TAILS.pop(next(iter(LOG_TAILS)))
+            return (path, *state), lines[-n:]
+        return None, lines[-n:]
+
+
+def cached_tail_text(path: Path | None, n: int = 240) -> list[str]:
+    return _log_tail_snapshot(path, n)[1]
+
+
+def logs_payload(log: Path | None, n: int, after: str) -> dict:
+    run_state, lines = _log_tail_snapshot(log, n)
+    console_state, console = _log_tail_snapshot(CONSOLE_LOG, 40)
+    filename = log.name if log else ""
+    revision = ""
+    if run_state is not None and console_state is not None:
+        stamp = repr((filename, n, run_state, console_state)).encode("utf-8")
+        revision = hashlib.sha256(stamp).hexdigest()
+    if revision and revision == after:
+        return {"revision": revision, "unchanged": True}
+    return {"revision": revision, "file": filename, "lines": lines, "console": console}
+
+
+def external_active(runs: list[ActiveRun] | None = None) -> bool:
+    if runs is None:
+        runs = active_runs(ROOT)
+    return any(run.owner != CONSOLE_OWNER for run in runs)
+
+
+def display_run_log(
+    runs: list[ActiveRun] | None = None, *, managed_running: bool | None = None,
+) -> Path | None:
+    if runs is None:
+        runs = active_runs(ROOT)
+    if managed_running is None:
+        with LOCK:
+            managed_running = PROC is not None and PROC.poll() is None
+    own_logs = [run.log for run in runs if run.owner == CONSOLE_OWNER]
+    if own_logs:
+        return max(own_logs, key=_mtime)
+    if managed_running:
+        return None
+    if runs:
+        return max((run.log for run in runs), key=_mtime)
+    return newest_run_log()
 
 
 def parse_progress(lines: list[str]) -> dict:
@@ -477,21 +541,19 @@ def parse_progress(lines: list[str]) -> dict:
 
 
 def version() -> str:
-    try:
-        return (ROOT / "VERSION").read_text(encoding="utf-8").strip() or "1.3.4"
-    except (OSError, UnicodeError):
-        return "1.3.4"
+    return __version__
 
 
 def status_payload() -> dict:
     with LOCK:
-        alive = PROC is not None and PROC.poll() is None
+        rc = PROC.poll() if PROC is not None else None
+        alive = PROC is not None and rc is None
         pid = PROC.pid if alive else None
         cmd = PROC_CMD if alive else ""
-        rc = PROC.poll() if PROC is not None else None
         started = PROC_START if alive else 0.0
-    log = newest_run_log()
-    lines = tail_text(log, 120)
+    runs = active_runs(ROOT)
+    log = display_run_log(runs, managed_running=alive)
+    lines = cached_tail_text(log, 120)
     return {
         "running": alive,
         "pid": pid,
@@ -499,7 +561,7 @@ def status_payload() -> dict:
         "label": CMD_LABEL.get(cmd, cmd),
         "started": started,
         "last_rc": rc,
-        "external": external_active(),
+        "external": external_active(runs),
         "version": version(),
         "log_file": log.name if log else "",
         "log_mtime": _mtime(log) if log else 0,
@@ -539,7 +601,7 @@ def start_job(cmd: str, force: bool = False, select: str = "", lessons: str = ""
         try:
             kw = {"cwd": str(ROOT), "stdin": subprocess.PIPE,
                   "stdout": fh, "stderr": subprocess.STDOUT,
-                  "env": _child_env()}
+                  "env": {**_child_env(), CONSOLE_OWNER_ENV: CONSOLE_OWNER}}
             if os.name == "nt":
                 kw["creationflags"] = (NO_WINDOW
                                        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
@@ -563,21 +625,30 @@ def stop_job() -> tuple[bool, str]:
         p = PROC
     if p is None or p.poll() is not None:
         return False, "当前没有由控制台启动的任务"
+    tree_stopped = False
     try:
         if os.name == "nt":
             # Windows：terminate() 本身就是硬杀（不会走 Python 的清理逻辑），
             # 且杀不掉 Playwright 拉起的浏览器子进程 → taskkill 连树清理，
             # 防浏览器野进程残留。旧文案"已发送停止指令"与行为不符，一并纠正。
-            subprocess.run(
+            result = subprocess.run(
                 ["taskkill", "/T", "/F", "/PID", str(p.pid)],
                 capture_output=True, timeout=15, creationflags=NO_WINDOW)
+            tree_stopped = result.returncode == 0
         else:
             p.terminate()
         try:
             p.wait(timeout=8)
         except subprocess.TimeoutExpired:
             p.kill()
-        return True, "已强制结束任务（连同其拉起的浏览器进程）"
+            p.wait(timeout=8)
+        if tree_stopped:
+            return True, "已强制结束任务（连同其拉起的浏览器进程）"
+        return True, "任务主进程已结束"
+    except subprocess.TimeoutExpired:
+        if p.poll() is not None:
+            return True, "任务主进程已结束"
+        return False, "停止任务超时，请刷新状态后重试"
     except OSError as e:
         return False, f"停止失败：{e}"
 
@@ -706,7 +777,7 @@ def _fetch_courses() -> tuple[bool, str, list[dict]]:
         r = subprocess.run([str(PY), "-u", "main.py", "--config", "config.yaml", "--list-courses"],
                            cwd=str(ROOT), stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=240,
-                           env=_child_env(), **_win_flags())
+                           env={**_child_env(), CONSOLE_OWNER_ENV: CONSOLE_OWNER}, **_win_flags())
         text = _decode_out(r.stdout)
     except subprocess.TimeoutExpired:
         return False, "拉取超时（240 秒），请重试", []
@@ -811,7 +882,6 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def do_GET(self):
-        touch()
         if not self._check_host():
             self._json({"error": "forbidden host"}, 403)
             return
@@ -820,6 +890,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"app": APP_TAG, "root": str(ROOT),
                         "port": SERVER.server_address[1] if SERVER else 0})
             return
+        touch()
         if p in ("/", "/index.html"):
             try:
                 self._send(200, HTML.read_bytes(), "text/html; charset=utf-8")
@@ -831,6 +902,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == "/api/logs":
             n = 240
+            after = ""
             q = self.path.split("?", 1)[1] if "?" in self.path else ""
             for kv in q.split("&"):
                 if kv.startswith("n="):
@@ -838,10 +910,9 @@ class Handler(BaseHTTPRequestHandler):
                         n = max(20, min(800, int(kv[2:])))
                     except ValueError:
                         pass
-            log = newest_run_log()
-            self._json({"file": log.name if log else "",
-                        "lines": tail_text(log, n),
-                        "console": tail_text(CONSOLE_LOG, 40) if CONSOLE_LOG.exists() else []})
+                elif kv.startswith("after="):
+                    after = kv[6:]
+            self._json(logs_payload(display_run_log(), n, after))
             return
         if p == "/api/config":
             try:
@@ -866,11 +937,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == "/api/reports":
             items = []
-            if OUTPUT.exists():
-                for f in sorted(OUTPUT.glob("*.md"), key=lambda x: x.stat().st_mtime, reverse=True)[:30]:
-                    items.append({"name": f.name, "size": f.stat().st_size,
-                                  "mtime": f.stat().st_mtime})
-            self._json({"items": items})
+            for path in OUTPUT.glob("*.md"):
+                try:
+                    info = path.stat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    items.append({"name": path.name, "size": info.st_size, "mtime": info.st_mtime})
+            items.sort(key=lambda item: item["mtime"], reverse=True)
+            self._json({"items": items[:30]})
             return
         if p == "/api/version":
             self._json({"version": version()})
@@ -989,33 +1064,10 @@ def main() -> int:
     # 诊断：每次启动都记一行，含时间戳与 pid，出问题时可直接看决策链
     print(f"[启动诊断] {time.strftime('%Y-%m-%d %H:%M:%S')} pid={os.getpid()} "
           f"argv={sys.argv[1:]} quiet={quiet}")
-    if not acquire_instance_mutex():
-        print("已有控制台实例正在启动或运行，正在切换到已有窗口")
-        if not quiet:
-            # 先尝试聚焦已有窗口（连点场景，绝大多数情况走这里）
-            if wait_for_window(1.5):
-                return 0
-            # ★ 2026-11-29 修复死锁：持锁的服务进程还活着，但它的窗口已被关掉，
-            #   而它自己不会再开窗；若这里也只聚焦不开窗，就谁都打不开控制台了。
-            #   确认服务确实在跑（find_running）后，由本进程补开一次窗口。
-            #   用的是独立 profile 的 open_app_window，不会带出日常 Edge 的学习通；
-            #   2 秒防抖挡住连点重复开窗。
-            port = find_running()
-            if port:
-                print(f"服务在跑但窗口已关闭，由本进程补开控制台窗口 :{port}")
-                open_app_window(f"http://127.0.0.1:{port}")
-            else:
-                print("另一个实例尚未就绪或窗口未出现，请稍后再点一次")
-        return 0
-    running = find_running()
-    if running:
-        url = f"http://127.0.0.1:{running}"
-        print(f"控制台已在运行：{url}")
-        if not quiet:
-            if not wait_for_window(1.5):
-                # 持锁者是我，但窗口不在（上次窗口被关、服务残留）→ 补开
-                open_app_window(url)
-        return 0
+    if not acquire_instance_mutex() or find_running():
+        if quiet or os.name != "nt":
+            return 0
+        return launch_console(no_browser=False, reuse_only=True)
     try:
         SERVER = bind_console_server()
     except OSError as exc:
@@ -1029,10 +1081,14 @@ def main() -> int:
     print("=" * 58)
     touch()
     threading.Thread(target=idle_watchdog, daemon=True).start()
-    if not quiet:
-        threading.Timer(0.7, lambda: open_app_window(url)).start()
-    else:
+    if quiet:
         print("  --no-browser：不自动打开窗口")
+    elif os.name == "nt":
+        threading.Thread(
+            target=launch_console,
+            kwargs={"no_browser": False, "reuse_only": True},
+            daemon=True,
+        ).start()
     try:
         SERVER.serve_forever(poll_interval=0.4)
     except KeyboardInterrupt:
@@ -1043,5 +1099,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    exit_code = launch_console("--no-browser" in sys.argv) if "--launch" in sys.argv else main()
-    raise SystemExit(exit_code)
+    if "--desktop" in sys.argv:
+        raise SystemExit(launch_desktop())
+    if "--launch" in sys.argv:
+        raise SystemExit(launch_console("--no-browser" in sys.argv))
+    raise SystemExit(main())

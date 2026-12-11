@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -10,7 +11,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT / "tools"))
@@ -46,6 +47,73 @@ class ConsoleResilienceTests(unittest.TestCase):
     def post(self, path, data):
         return self.request(path, "POST", json.dumps(data))
 
+    def begin_run_fixture(self, log, owner=""):
+        child = subprocess.Popen(
+            [sys._base_executable, "-c",
+             "from cxlab.run_activity import register_run; from pathlib import Path; import sys\n"
+             "with register_run(Path(sys.argv[1]), Path(sys.argv[2])): sys.stdin.buffer.read(1)\n",
+             str(self.root), str(log)],
+            cwd=PROJECT, stdin=subprocess.PIPE, env={**ui._child_env(), ui.CONSOLE_OWNER_ENV: owner},
+            **ui._win_flags(),
+        )
+
+        def cleanup():
+            child.stdin.close()
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+
+        self.addCleanup(cleanup)
+        until = time.monotonic() + 5
+        while time.monotonic() < until and child.poll() is None:
+            if any(run.pid == child.pid for run in ui.active_runs(self.root)):
+                return child
+            time.sleep(0.02)
+        self.fail("任务测试进程未能登记运行状态")
+
+    def test_recent_finished_log_does_not_block_restart(self):
+        (self.root / "run_previous.log").write_text("completed\n", encoding="utf-8")
+        finished = Mock()
+        finished.poll.return_value = 0
+        with patch.object(ui, "PROC", finished), patch.object(ui.subprocess, "Popen") as launch:
+            code, data = self.request("/api/status")
+            self.assertEqual(code, 200)
+            self.assertFalse(data["external"])
+            self.assertEqual(data["last_rc"], 0)
+            self.assertEqual(self.post("/api/run", {"cmd": "dry"})[0], 200)
+            self.assertEqual(launch.call_args.kwargs["env"][ui.CONSOLE_OWNER_ENV], ui.CONSOLE_OWNER)
+
+    def test_external_run_uses_its_registered_log_until_exit(self):
+        log = self.root / "custom" / "run_external.log"
+        log.parent.mkdir()
+        log.write_text("进度 1/2s (50%)", encoding="utf-8")
+        (self.root / "run_newer.log").write_text("unrelated", encoding="utf-8")
+        process = self.begin_run_fixture(log)
+        status = self.request("/api/status")[1]
+        self.assertTrue(status["external"])
+        self.assertEqual(status["log_file"], log.name)
+        self.assertEqual(status["progress"]["pct"], 50)
+        with patch.object(ui.subprocess, "Popen") as launch:
+            self.assertEqual(self.post("/api/run", {"cmd": "dry"})[0], 409)
+            launch.assert_not_called()
+        process.kill()
+        process.wait(timeout=5)
+        self.assertFalse(self.request("/api/status")[1]["external"])
+        self.assertFalse(list((self.root / "state" / "active_runs").glob("*.json")))
+
+    def test_local_run_has_priority_and_cleans_up_its_record(self):
+        local_log = self.root / "run_local.log"
+        local_log.write_text("local", encoding="utf-8")
+        external_log = self.root / "run_external.log"
+        external_log.write_text("external", encoding="utf-8")
+        local = self.begin_run_fixture(local_log, ui.CONSOLE_OWNER)
+        self.begin_run_fixture(external_log)
+        with patch.object(ui, "PROC", local):
+            self.assertEqual(self.request("/api/status")[1]["log_file"], local_log.name)
+            local.stdin.close()
+            self.assertEqual(local.wait(timeout=5), 0)
+            self.assertEqual(self.request("/api/status")[1]["log_file"], external_log.name)
+
     def test_log_tails_and_progress(self):
         path = self.root / "run_test.log"
         lines = ["空行后是中文", "", "09:00:20 [INFO] 进度 5/10s (50%)", "进度 999/1s (999%)"]
@@ -64,6 +132,13 @@ class ConsoleResilienceTests(unittest.TestCase):
         self.assertTrue(ui.tail_text(path, 1)[0].endswith("end"))
         path.unlink()
         self.assertEqual(ui.tail_text(path), [])
+
+    def test_status_and_log_poll_share_a_historical_selection(self):
+        (self.root / "run_history.log").write_text("history\n", encoding="utf-8")
+        with patch.object(ui.glob, "glob", wraps=ui.glob.glob) as scan:
+            self.assertEqual(self.request("/api/status")[1]["log_file"], "run_history.log")
+            self.assertEqual(self.request("/api/logs")[1]["file"], "run_history.log")
+        scan.assert_called_once()
 
     def test_partial_cache_and_log_fallback(self):
         for timestamp in ("broken", float("nan"), time.time() + 3600):
@@ -121,6 +196,75 @@ class ConsoleResilienceTests(unittest.TestCase):
         self.assertEqual(ui.CONFIG.read_bytes(), before)
         ui.CONFIG.write_bytes(b"\xff")
         self.assertEqual(self.request("/api/config")[0], 422)
+
+    def test_reports_skip_unavailable_files(self):
+        older = self.root / "older.md"
+        newer = self.root / "newer.md"
+        missing = self.root / "removed.md"
+        (self.root / "directory.md").mkdir()
+        for report in (older, newer, missing):
+            report.write_bytes(b"report")
+        now = time.time()
+        os.utime(older, (now - 60, now - 60))
+        original_stat = Path.stat
+
+        def report_stat(path, *args, **kwargs):
+            if path == missing:
+                raise FileNotFoundError(path)
+            return original_stat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", report_stat):
+            code, data = self.request("/api/reports")
+        self.assertEqual(code, 200)
+        self.assertEqual([(item["name"], item["size"]) for item in data["items"]],
+                         [("newer.md", 6), ("older.md", 6)])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows taskkill regression")
+    def test_stop_timeout_returns_a_response(self):
+        process = Mock(pid=42)
+        process.poll.return_value = None
+        with patch.object(ui, "PROC", process), patch.object(
+            ui.subprocess, "run", side_effect=subprocess.TimeoutExpired("taskkill", 15),
+        ):
+            code, data = self.post("/api/stop", {})
+        self.assertEqual(code, 200)
+        self.assertFalse(data["ok"])
+        self.assertIn("超时", data["message"])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows taskkill regression")
+    def test_stop_waits_for_fallback_kill(self):
+        process = Mock(pid=42)
+        process.poll.return_value = None
+        process.wait.side_effect = [subprocess.TimeoutExpired("task", 8), 1]
+        with patch.object(ui, "PROC", process), patch.object(
+            ui.subprocess, "run", return_value=subprocess.CompletedProcess([], 1),
+        ):
+            code, data = self.post("/api/stop", {})
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["message"], "任务主进程已结束")
+        process.kill.assert_called_once_with()
+        self.assertEqual(process.wait.call_count, 2)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows desktop launcher")
+    def test_desktop_launcher_uses_the_gui_path(self):
+        with patch.object(ui, "fix_stdio") as redirect, patch.object(
+            ui, "launch_console", return_value=0,
+        ) as launch, patch("ctypes.windll") as win32:
+            self.assertEqual(ui.launch_desktop(), 0)
+        redirect.assert_called_once()
+        launch.assert_called_once()
+        self.assertFalse(launch.call_args.kwargs["no_browser"])
+        win32.user32.MessageBoxW.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows desktop launcher")
+    def test_desktop_launcher_shows_a_dialog_when_startup_fails(self):
+        with patch.object(ui, "fix_stdio"), patch.object(
+            ui, "launch_console", return_value=1,
+        ), patch("ctypes.windll") as win32:
+            self.assertEqual(ui.launch_desktop(), 1)
+        win32.user32.MessageBoxW.assert_called_once()
+        self.assertIn("webui_boot.log", win32.user32.MessageBoxW.call_args.args[1])
 
     def test_course_fetch_serializes_with_task_launch(self):
         entered = threading.Event()

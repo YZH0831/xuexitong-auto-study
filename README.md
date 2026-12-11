@@ -3,7 +3,7 @@
 ![CI](https://github.com/YZH0831/xuexitong-auto-study/actions/workflows/ci.yml/badge.svg)
 ![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)
 ![License](https://img.shields.io/badge/license-GPL--3.0-green)
-![Version](https://img.shields.io/badge/version-v1.3.1-orange)
+![Version](https://img.shields.io/badge/version-v1.3.5-orange)
 
 > 用 **真实浏览器**（Playwright 驱动本机 Edge）完成学习通/超星课程的视频、音频、课件、章节测验，
 > 带**字体混淆解码**、**选项顺序对齐**、**题库→大模型→双源搜题→兜底推理**四级答题链路，
@@ -19,13 +19,14 @@
 > local web console, hardened submission evidence and answer-bank integrity.
 > Windows/macOS/Linux, GPL-3.0.
 
-当前版本：**v1.3.1**（2026-12-10）｜平台：Windows 10/11（另有 macOS/Linux 的 `.sh` 脚本）｜许可：GPL-3.0
+当前版本：**v1.3.5**（2026-12-11）｜平台：Windows 10/11（另有 macOS/Linux 的 `.sh` 脚本）｜许可：GPL-3.0
 GitHub 仓库：https://github.com/YZH0831/xuexitong-auto-study
 
 ## 更新说明
 
-当前 **v1.3.1**（2026-12-10）已在 [Releases](https://github.com/YZH0831/xuexitong-auto-study/releases) 发布，下载 `chaoxing-auto-study-v1.3.1.zip` 解压覆盖即可升级（`config.yaml` 等本地配置不会被覆盖）。
+已发布的分发包可在 [Releases](https://github.com/YZH0831/xuexitong-auto-study/releases) 下载。解压覆盖可升级，分发包不包含 `config.yaml` 等本地配置。
 
+- **v1.3.5**：优化 Windows 桌面入口和本地控制台，准确区分运行中的任务和已结束任务，减少空闲时的日志读取。
 - **v1.3.1**：新增错题清理与防重复课程卡片（`forget` / `dedup_courses`）、多选题仅匹配 1 项拒绝盲选提交、视频倍速按钮 UI 切换与重设上限；优化桌面入口与 Web 控制台（YAML 保存校验、句柄释放、并行端口探测），修复 `hint=-1` 状态误判、`②-A` 重复 1x 重播及弹题误删题库等问题。
 - **v1.3.0**：视频弹题自动作答（本地题库 → 联网搜题 → 大模型，不再因为没配大模型就转人工）；Key 加密保存（Windows DPAPI）；搜题改在后台进行、不再开新标签页打断播放；修复日志写「采用 3x」实际按 1x 播放、弹题可能交白卷却报成功等问题。
 - **v1.2.9**：网络抖动不再被误判为登录失效，不再动不动要求重新扫码。
@@ -166,13 +167,15 @@ fonttools>=4.60       # 解析加密字体（题面还原）
 
 ## 五、使用
 
+Windows 安装完成后，在项目目录运行 `setup.bat --shortcut` 创建桌面快捷方式，双击即可打开本地 Web 控制台。项目移动后，可运行 `setup.bat --replace-shortcut` 重建原快捷方式。启动失败时可查看 `logs/webui_boot.log`，也可运行 `webui.bat` 查看启动错误。
+
 ### 图形菜单（推荐）
 
-双击 `start.bat`（桌面快捷方式同理）：
+双击 `start.bat` 打开命令菜单。
 
 ```
 ============================================================
-               学习通自动化助手  v1.3.1
+               学习通自动化助手  v1.3.5
 ============================================================
    大模型答题：[已启用] deepseek-flash  sk-e98***2099
 ------------------------------------------------------------

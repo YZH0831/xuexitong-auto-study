@@ -1,254 +1,221 @@
-# -*- coding: utf-8 -*-
-"""回归测试：没有有效地址时绝不允许启动浏览器。
+"""Behavioral tests for the local console browser and launcher."""
 
-历史 bug：连点两次 bat 时，第二个实例抢锁失败、首个实例端口还没绑好，
-会带着空 url 执行 `edge --app=`（空地址）。Edge 拿不到目标就恢复上次会话，
-用户看到「还没选课就自动弹出学习通」。
-
-用法：python tests/test_no_spurious_browser.py
-"""
-import time
-import sys
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+import ctypes
 from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
 import web_ui  # noqa: E402
-
-PASS, FAIL = 0, 0
-
-
-def check(name, fn):
-    global PASS, FAIL
-    try:
-        fn()
-        PASS += 1
-        print(f"  ✓ {name}")
-    except Exception as exc:  # noqa: BLE001
-        FAIL += 1
-        print(f"  ✗ {name} — {type(exc).__name__}: {exc}")
+from tools.windows_console_window import ConsoleWindows  # noqa: E402
 
 
-class _Recorder:
-    """记录 Popen / webbrowser.open 是否被调用。"""
-
-    def __init__(self):
-        self.popen_calls = []
-        self.web_calls = []
+URL = "http://127.0.0.1:8765"
 
 
-def _patch(rec):
-    orig_popen = web_ui.subprocess.Popen
-    orig_web = web_ui.webbrowser.open
-    orig_focus = web_ui.focus_window
-    orig_wait = web_ui.wait_for_window
+class BrowserLaunchTests(unittest.TestCase):
+    def test_invalid_urls_never_launch_a_browser(self):
+        for url in ("", "   ", "https://example.com", "http://localhost:8765",
+                    "http://127.0.0.1:1234", URL + "/path",
+                    URL + "\nhttp://example.com", "file:///C:/Windows"):
+            with self.subTest(url=url), patch("tools.windows_console_window.ConsoleWindows") as api, \
+                    patch.object(web_ui.subprocess, "Popen") as popen, patch("webbrowser.open") as default:
+                self.assertIs(web_ui.open_app_window(url), web_ui.WindowState.UNAVAILABLE)
+                api.assert_not_called()
+                popen.assert_not_called()
+                default.assert_not_called()
 
-    def fake_popen(args, **kw):
-        rec.popen_calls.append(args)
-        return type("P", (), {"pid": 0})()
+    def test_valid_url_waits_for_its_profile_window_and_reuses_it(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(web_ui, "LOGS", Path(directory)), \
+                patch("tools.windows_console_window.ConsoleWindows") as api, \
+                patch.object(web_ui, "edge_path", return_value=Path("C:/fake/msedge.exe")), \
+                patch.object(web_ui.time, "sleep"), patch.object(web_ui.subprocess, "Popen") as popen:
+            windows = api.return_value
+            windows.find.side_effect = [None, 432, 432]
+            windows.activate.return_value = True
+            self.assertIs(web_ui.open_app_window(URL), web_ui.WindowState.FOREGROUND)
+            self.assertIs(web_ui.open_app_window(URL), web_ui.WindowState.FOREGROUND)
+            popen.assert_called_once()
+            self.assertIn("--app=" + URL, popen.call_args.args[0])
+            self.assertIn(f"--user-data-dir={Path(directory) / 'edge-profile'}", popen.call_args.args[0])
+            windows.activate.assert_called_with(432)
 
-    web_ui.subprocess.Popen = fake_popen
-    web_ui.webbrowser.open = lambda u, *a, **k: rec.web_calls.append(u)
-    # 避免真的去找/聚焦窗口
-    web_ui.focus_window = lambda: False
-    web_ui.wait_for_window = lambda *a, **k: False
-    return (orig_popen, orig_web, orig_focus, orig_wait)
+    def test_existing_window_that_cannot_take_focus_does_not_relaunch(self):
+        with patch("tools.windows_console_window.ConsoleWindows") as api, \
+                patch.object(web_ui.subprocess, "Popen") as popen:
+            api.return_value.find.return_value = 432
+            api.return_value.activate.return_value = False
+            self.assertIs(web_ui.open_app_window(URL), web_ui.WindowState.AVAILABLE)
+            popen.assert_not_called()
 
+    def test_edge_process_start_alone_does_not_report_window_ready(self):
+        with patch("tools.windows_console_window.ConsoleWindows") as api, \
+                patch.object(web_ui, "_start_edge", return_value=True), \
+                patch.object(web_ui.time, "monotonic", side_effect=(0, 7)):
+            api.return_value.find.return_value = None
+            self.assertIs(web_ui.open_app_window(URL), web_ui.WindowState.UNAVAILABLE)
 
-def _unpatch(saved):
-    web_ui.subprocess.Popen, web_ui.webbrowser.open, \
-        web_ui.focus_window, web_ui.wait_for_window = saved
+    def test_unavailable_edge_never_opens_default_browser(self):
+        with patch("tools.windows_console_window.ConsoleWindows") as api, \
+                patch.object(web_ui, "edge_path", return_value=None), patch("webbrowser.open") as default:
+            api.return_value.find.return_value = None
+            self.assertIs(web_ui.open_app_window(URL), web_ui.WindowState.UNAVAILABLE)
+            default.assert_not_called()
 
+    def test_competing_entry_requires_a_confirmed_service_to_open_window(self):
+        report = Mock()
+        with patch.object(web_ui, "wait_running_port", return_value=0), \
+                patch.object(web_ui, "open_app_window") as show, patch.object(web_ui.subprocess, "Popen") as popen:
+            self.assertEqual(web_ui.launch_locked(False, reuse_only=True, report=report), 1)
+            show.assert_not_called()
+            popen.assert_not_called()
+        self.assertIn("尚未就绪", report.call_args.args[0])
 
-def t_empty_url_opens_nothing():
-    rec = _Recorder()
-    saved = _patch(rec)
-    try:
-        ok = web_ui.open_app_window("")
-    finally:
-        _unpatch(saved)
-    assert ok is False, "空 url 应返回 False"
-    assert not rec.popen_calls, f"空 url 不应启动浏览器进程，实际: {rec.popen_calls}"
-    assert not rec.web_calls, f"空 url 不应调 webbrowser.open，实际: {rec.web_calls}"
+    def test_competing_entry_reuses_confirmed_service_and_reports_background_window(self):
+        report = Mock()
+        with patch.object(web_ui, "wait_running_port", return_value=8765), \
+                patch.object(web_ui, "open_app_window", return_value=web_ui.WindowState.AVAILABLE) as show, \
+                patch.object(web_ui.subprocess, "Popen") as popen:
+            self.assertEqual(web_ui.launch_locked(False, reuse_only=True, report=report), 0)
+            show.assert_called_once_with(URL)
+            popen.assert_not_called()
+        self.assertIn("任务栏", report.call_args.args[0])
 
+    def test_window_failure_report_contains_usable_local_address(self):
+        report = Mock()
+        with patch.object(web_ui, "find_running", return_value=8765), \
+                patch.object(web_ui, "open_app_window", return_value=web_ui.WindowState.UNAVAILABLE):
+            self.assertEqual(web_ui.launch_locked(False, report=report), 1)
+        self.assertIn(URL, report.call_args.args[0])
 
-def t_blank_url_opens_nothing():
-    rec = _Recorder()
-    saved = _patch(rec)
-    try:
-        ok = web_ui.open_app_window("   ")
-    finally:
-        _unpatch(saved)
-    assert ok is False and not rec.popen_calls and not rec.web_calls, \
-        "纯空白 url 也不应启动浏览器"
-
-
-def t_valid_url_still_opens():
-    """有有效地址时仍要正常打开（不能把功能改没了）。"""
-    rec = _Recorder()
-    saved = _patch(rec)
-    orig_edge = web_ui.edge_path
-    web_ui.edge_path = lambda: Path("C:/fake/msedge.exe")
-    web_ui._LAST_APP_LAUNCH = 0.0
-    try:
-        ok = web_ui.open_app_window("http://127.0.0.1:8765")
-    finally:
-        web_ui.edge_path = orig_edge
-        _unpatch(saved)
-    assert ok is True, "有效地址应返回 True"
-    assert rec.popen_calls, "有效地址应启动 Edge"
-    joined = " ".join(str(x) for x in rec.popen_calls[0])
-    assert "http://127.0.0.1:8765" in joined, f"命令行应含目标地址: {joined}"
-    assert "--app=http://127.0.0.1:8765" in joined, "应以 --app 模式打开"
-
-
-def t_url_must_be_local_console():
-    """外部地址 / 畸形地址绝不能交给浏览器。"""
-    good = "http://127.0.0.1:8765"
-    assert web_ui.safe_console_url(good) == good
-    for bad in ("", "   ", "https://www.chaoxing.com", "http://localhost:8765",
-                "http://127.0.0.1:1234", "http://127.0.0.1:8765/evil",
-                "http://127.0.0.1:8765\nhttp://evil.com", "file:///C:/Windows"):
-        assert web_ui.safe_console_url(bad) == "", f"不该放行: {bad!r}"
-
-
-def t_external_url_launches_nothing():
-    rec = _Recorder()
-    saved = _patch(rec)
-    try:
-        ok = web_ui.open_app_window("https://www.chaoxing.com")
-    finally:
-        _unpatch(saved)
-    assert ok is False and not rec.popen_calls and not rec.web_calls, \
-        "外部地址不应启动任何浏览器"
+    def test_explicit_no_browser_mode_leaves_window_alone(self):
+        with patch.object(web_ui, "find_running", return_value=8765), \
+                patch.object(web_ui, "open_app_window") as show:
+            self.assertEqual(web_ui.launch_locked(True), 0)
+            show.assert_not_called()
 
 
-def t_focus_only_never_launches():
-    """allow_launch=False 时只聚焦窗口，绝不新开浏览器。"""
-    rec = _Recorder()
-    saved = _patch(rec)
-    try:
-        ok = web_ui.open_app_window("http://127.0.0.1:8765", allow_launch=False)
-    finally:
-        _unpatch(saved)
-    assert ok is False and not rec.popen_calls and not rec.web_calls, \
-        "只聚焦模式不应启动浏览器"
+class OwnershipTests(unittest.TestCase):
+    def windows_api(self, user32):
+        self.enter_patch(patch.object(ctypes, "WinDLL", return_value=user32, create=True))
+        self.enter_patch(patch.object(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, create=True))
+        return ConsoleWindows()
 
+    def enter_patch(self, mock_patch):
+        # unittest.TestCase.enterContext is available in Python 3.11 and later.
+        value = mock_patch.start()
+        self.addCleanup(mock_patch.stop)
+        return value
 
-def t_debounce_blocks_double_launch():
-    """2 秒内的第二次开窗请求被吞掉。"""
-    rec = _Recorder()
-    saved = _patch(rec)
-    orig_edge = web_ui.edge_path
-    web_ui.edge_path = lambda: Path("C:/fake/msedge.exe")
-    web_ui._LAST_APP_LAUNCH = 0.0
-    try:
-        web_ui.open_app_window("http://127.0.0.1:8765")
-        web_ui.open_app_window("http://127.0.0.1:8765")
-    finally:
-        web_ui.edge_path = orig_edge
-        _unpatch(saved)
-    assert len(rec.popen_calls) == 1, f"连点只应起一次 Edge，实际 {len(rec.popen_calls)} 次"
+    def test_same_title_window_from_a_different_profile_is_skipped(self):
+        user32 = Mock()
+        user32.FindWindowExW.return_value = 100
+        user32.IsWindowVisible.return_value = True
 
+        def set_pid(window, out):
+            out._obj.value = {100: 7, 101: 14, 102: 7, 103: 7}[window]
+            return 1
 
-def t_no_default_browser_fallback():
-    """源码层面禁止 webbrowser.open 兜底：默认浏览器会恢复上次会话。"""
-    src = (ROOT / "tools" / "web_ui.py").read_text(encoding="utf-8")
-    seg = src[src.find("def open_app_window("):]
-    seg = seg[:seg.find("\ndef find_running(")]
-    assert "webbrowser.open(" not in seg, "open_app_window 里仍会打开默认浏览器"
+        def set_class(window, out, _size):
+            out.value = "Chrome_WidgetWin_1" if window != 102 else "Chrome_WidgetWin_0"
+            return len(out.value)
 
+        def set_title(_window, out, _size):
+            out.value = web_ui.WINDOW_TITLE
+            return len(out.value)
 
-def t_main_loser_only_reopens_confirmed_service():
-    """抢锁失败分支：先聚焦；只有确认服务在跑但窗口没了才补开，绝不盲目开浏览器。"""
-    src = (ROOT / "tools" / "web_ui.py").read_text(encoding="utf-8")
-    seg = src[src.find("if not acquire_instance_mutex():"):]
-    seg = seg[:seg.find("running = find_running()")]
-    assert "wait_for_window(" in seg, "应先尝试聚焦已有窗口"
-    assert "find_running()" in seg, "补开前必须确认服务确实在跑"
-    # open_app_window 只能在 find_running() 返回端口之后调用
-    i_find = seg.find("port = find_running()")
-    i_open = seg.find("open_app_window(f\"http://127.0.0.1:{port}\")")
-    assert i_find >= 0 and i_open > i_find, "补开窗口必须在确认服务端口之后"
-    assert "尚未就绪" in seg, "服务未就绪时应提示而非开窗"
-
-
-def t_run_is_serialized():
-    """/api/run 的检查与赋值必须串行化，防止连点起两个刷课进程。"""
-    src = (ROOT / "tools" / "web_ui.py").read_text(encoding="utf-8")
-    seg = src[src.find("def start_job("):]
-    seg = seg[:seg.find("\ndef stop_job(")]
-    assert "with START_LOCK:" in seg, "start_job 缺少串行化锁"
-    assert seg.index("with START_LOCK:") < seg.index("PROC, PROC_CMD, PROC_START = p"), \
-        "进程登记必须在锁内"
-
-
-def t_open_picker_never_auto_fetches():
-    """点「选择课程」只读缓存：即使缓存过期，也不能自动拉课程开 Edge 学习通。"""
-    calls, out = [], []
-    orig_load, orig_fetch, orig_ext = web_ui.load_courses, web_ui.fetch_courses, web_ui.external_active
-    orig_maybe = getattr(web_ui, "maybe_refresh_courses", None)
-
-    class Req:
-        path = "/api/courses"
-        headers = {"Host": "127.0.0.1"}
-
-        def _check_host(self):
+        def enumerate_windows(callback, argument):
+            for handle in (101, 102, 103):
+                if not callback(handle, argument):
+                    break
             return True
 
-        def _json(self, obj, code=200):
-            out.append(obj)
+        user32.GetWindowThreadProcessId.side_effect = set_pid
+        user32.GetClassNameW.side_effect = set_class
+        user32.GetWindowTextW.side_effect = set_title
+        user32.EnumWindows.side_effect = enumerate_windows
 
-    web_ui.load_courses = lambda: {"ts": 0, "items": [{"name": "测试课"}],
-                                   "source": "log", "need_refresh": True}
-    web_ui.fetch_courses = lambda *a, **k: calls.append(("fetch", a, k))
-    web_ui.external_active = lambda: False
-    if orig_maybe:
-        web_ui.maybe_refresh_courses = lambda *a, **k: calls.append(("maybe", a, k)) or True
-    try:
-        web_ui.Handler.do_GET(Req())
-        time.sleep(0.2)  # 旧实现会在后台线程里拉课程，等它有机会暴露
-    finally:
-        web_ui.load_courses, web_ui.fetch_courses, web_ui.external_active = \
-            orig_load, orig_fetch, orig_ext
-        if orig_maybe:
-            web_ui.maybe_refresh_courses = orig_maybe
-        elif hasattr(web_ui, "maybe_refresh_courses"):
-            del web_ui.maybe_refresh_courses
-    assert out and out[0]["stale"] is True, "过期缓存应标记为过期，提示用户手动拉取"
-    assert out[0]["refreshing"] is False, "打开选择器不应报告后台正在拉取"
-    assert not calls, f"打开选择器触发了自动拉取（会弹出 Edge 学习通）：{calls}"
+        profile = Path("C:/test-profile")
+        self.assertEqual(self.windows_api(user32).find(profile, web_ui.WINDOW_TITLE), 103)
+        self.assertEqual(user32.FindWindowExW.call_args.args[2:], ("Chrome_MessageWindow", str(profile)))
 
+    def test_matching_title_alone_is_insufficient_without_profile_owner(self):
+        user32 = Mock()
+        user32.FindWindowExW.return_value = None
+        self.assertIsNone(self.windows_api(user32).find(Path("C:/test-profile"), web_ui.WINDOW_TITLE))
+        user32.EnumWindows.assert_not_called()
 
-def t_fetch_endpoint_is_explicit_only():
-    """源码层面确认：只有 /api/courses/fetch 能拉取课程。"""
-    src = (ROOT / "tools" / "web_ui.py").read_text(encoding="utf-8")
-    seg = src[src.find('if p == "/api/courses":'):]
-    seg = seg[:seg.find('if p == "/api/reports":')]
-    assert "fetch_courses(" not in seg and "maybe_refresh_courses(" not in seg, \
-        "查看课程列表的接口仍会自动拉课程"
-    assert 'if p == "/api/courses/fetch":' in src, "显式拉取接口不能丢"
-    html = (ROOT / "tools" / "web_ui.html").read_text(encoding="utf-8")
-    assert "正在自动从平台拉取" not in html and "正在自动拉取最新课程" not in html, \
-        "前端仍在提示会自动拉取，与实际行为不符"
+    def test_denied_foreground_restores_and_flashes_without_reporting_success(self):
+        user32 = Mock()
+        user32.IsIconic.return_value = True
+        user32.GetForegroundWindow.return_value = 17
+        user32.SetForegroundWindow.return_value = False
+        with patch("tools.windows_console_window.time.monotonic", side_effect=(0, 1)):
+            self.assertFalse(self.windows_api(user32).activate(432))
+        user32.ShowWindowAsync.assert_called_once_with(432, 9)
+        user32.FlashWindow.assert_called_once_with(432, True)
+
+    def test_actual_foreground_handle_confirms_activation(self):
+        user32 = Mock()
+        user32.IsIconic.return_value = False
+        user32.GetForegroundWindow.side_effect = [17, 432]
+        self.assertTrue(self.windows_api(user32).activate(432))
+        user32.SetForegroundWindow.assert_called_once_with(432)
+        user32.ShowWindowAsync.assert_not_called()
+        user32.FlashWindow.assert_not_called()
 
 
-print("[空地址不启动浏览器 · 回归测试]")
-check("空 url 不启动任何浏览器", t_empty_url_opens_nothing)
-check("纯空白 url 不启动浏览器", t_blank_url_opens_nothing)
-check("有效 url 仍正常打开", t_valid_url_still_opens)
-check("只放行本地控制台地址", t_url_must_be_local_console)
-check("外部地址不启动浏览器", t_external_url_launches_nothing)
-check("只聚焦模式不启动浏览器", t_focus_only_never_launches)
-check("连点开窗有 2 秒防抖", t_debounce_blocks_double_launch)
-check("不再调用默认浏览器兜底", t_no_default_browser_fallback)
-check("抢锁失败仅在服务确认在跑时补开窗口", t_main_loser_only_reopens_confirmed_service)
-check("运行任务启动已串行化", t_run_is_serialized)
-check("打开选择课程不会自动拉取课程", t_open_picker_never_auto_fetches)
-check("课程拉取只走显式按钮", t_fetch_endpoint_is_explicit_only)
+class ConsoleEntryTests(unittest.TestCase):
+    def test_only_one_job_starts_when_two_requests_arrive(self):
+        entered = threading.Event()
+        release = threading.Event()
 
-print("\n" + "=" * 60)
-print(f"结果：{PASS}/{PASS + FAIL} 通过" + (f"，{FAIL} 失败" if FAIL else "，全绿 ✓"))
-print("=" * 60)
-raise SystemExit(1 if FAIL else 0)
+        def create_process(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return Mock(poll=Mock(return_value=None), pid=123)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.multiple(web_ui, LOGS=Path(directory), CONSOLE_LOG=Path(directory) / "console.log",
+                               PY=Path(sys.executable), PROC=None, PROC_CMD="", PROC_START=0.0), \
+                patch.object(web_ui, "external_active", return_value=False), \
+                patch.object(web_ui.subprocess, "Popen", side_effect=create_process) as popen, \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(web_ui.start_job, "dry")
+            try:
+                self.assertTrue(entered.wait(2))
+                second = pool.submit(web_ui.start_job, "dry")
+                with self.assertRaises(TimeoutError):
+                    second.result(timeout=0.1)
+            finally:
+                release.set()
+            self.assertTrue(first.result(timeout=3)[0])
+            self.assertFalse(second.result(timeout=3)[0])
+            popen.assert_called_once()
+
+    def test_opening_course_selection_uses_cache_without_starting_browser(self):
+        request = web_ui.Handler.__new__(web_ui.Handler)
+        request.path = "/api/courses"
+        request.headers = {"Host": "127.0.0.1"}
+        request._json = Mock()
+        cache = {"ts": 0, "items": [{"name": "测试课"}], "source": "log", "need_refresh": True}
+        with patch.object(web_ui, "load_courses", return_value=cache), \
+                patch.object(web_ui, "fetch_courses") as fetch, \
+                patch.object(web_ui.subprocess, "Popen") as popen:
+            request.do_GET()
+            fetch.assert_not_called()
+            popen.assert_not_called()
+        response = request._json.call_args.args[0]
+        self.assertTrue(response["stale"])
+        self.assertFalse(response["refreshing"])
+
+
+if __name__ == "__main__":
+    unittest.main()

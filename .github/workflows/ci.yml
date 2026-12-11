@@ -69,3 +69,23 @@ jobs:
 
       # 不再上传构建产物：分发包只在 Release 里发布一份，
       # 避免 artifact 长期堆积（private 数据的旧包曾因此残留）
+
+  windows-launchers:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Verify Windows launcher and shortcut
+        run: python -m unittest discover -s tests -p test_windows_launchers.py
+      - name: Verify local web console
+        run: python -m unittest discover -s tests -p test_web_console_resilience.py
+      - name: Verify console polling
+        run: python -m unittest discover -s tests -p test_console_polling.py
+      - name: Verify browser launch decisions
+        run: python tests/test_no_spurious_browser.py

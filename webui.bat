@@ -1,5 +1,6 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
+set "ERRORLEVEL="
 chcp 936 >nul 2>&1
 set "DESKTOP="
 if "%~1"=="" set "DESKTOP=1"
@@ -24,14 +25,14 @@ goto done
 
 :check
 set "PY=.venv\Scripts\python.exe"
+set "PROBE=import sys; sys.exit(sys.version_info < (3, 10))"
 if not exist "tools\web_ui.py" (
     echo [错误] 控制台程序 tools\web_ui.py 缺失。
     goto done
 )
 if not exist "%PY%" goto repair
-"%PY%" -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>&1
-if errorlevel 1 goto repair
-goto launch
+"%PY%" -c "%PROBE%" >nul 2>&1
+if "%ERRORLEVEL%"=="0" goto launch
 
 :repair
 echo [错误] 项目虚拟环境缺失或无法启动。
@@ -48,8 +49,12 @@ if not "%ERRORLEVEL%"=="1" goto done
 call "setup.bat" --no-pause
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" goto done
-if exist "%PY%" goto launch
-echo [错误] 安装结束后仍缺少 %PY%。
+if not exist "%PY%" goto repair_failed
+"%PY%" -c "%PROBE%" >nul 2>&1
+if "%ERRORLEVEL%"=="0" goto launch
+
+:repair_failed
+echo [错误] 安装结束后 %PY% 仍无法运行 Python 3.10 或更高版本。
 set "RC=1"
 goto done
 

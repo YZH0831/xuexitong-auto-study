@@ -1,11 +1,13 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
+set "ERRORLEVEL="
 chcp 936 >nul 2>&1
 title 学习通自动化助手
 
 rem 可通过 CX_ASSISTANT_PROJECT 指定项目目录。复制到项目目录也能直接运行。
-set "PROJECT=%CX_ASSISTANT_PROJECT%"
-if not defined PROJECT if exist "%~dp0main.py" if exist "%~dp0start.bat" set "PROJECT=%~dp0."
+set "PROJECT="
+if defined CX_ASSISTANT_PROJECT set "PROJECT=%CX_ASSISTANT_PROJECT:"=%"
+if not defined PROJECT if exist "%~dp0main.py" set "PROJECT=%~dp0."
 if not defined PROJECT set "PROJECT=%USERPROFILE%\WorkBuddy\2026-10-13-21-34-43\chaoxing-lab-safety"
 for %%P in ("%PROJECT%") do set "PROJECT=%%~fP"
 

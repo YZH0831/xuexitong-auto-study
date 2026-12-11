@@ -190,6 +190,7 @@ svg.ic{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.7;str
 @media(max-width:640px){
   .wrap{padding:18px 16px 32px} .tiles{grid-template-columns:1fr} .tile.hero-tile{grid-column:span 1}
   .brand h1{font-size:16px} .addr{display:none} .stat-grid{grid-template-columns:1fr 1fr}
+  .term-h{flex-wrap:wrap;gap:8px} .term-h .name{flex-basis:calc(100% - 48px)}
 }
 </style>
 </head>
@@ -221,7 +222,7 @@ svg.ic{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.7;str
   <header class="top">
     <div class="logo"><svg><use href="#i-logo"/></svg></div>
     <div class="brand">
-      <h1>学习通自动化助手 <span class="ver" id="ver">v1.3.4</span></h1>
+      <h1>学习通自动化助手 <span class="ver" id="ver">v1.3.5</span></h1>
       <div class="sub">Chaoxing Auto Study · 本地控制台</div>
     </div>
     <div class="top-right">
@@ -338,6 +339,8 @@ svg.ic{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.7;str
           <div class="term-h">
             <span class="dots"><i></i><i></i><i></i></span>
             <span class="name" id="logName">run_*.log</span>
+            <button class="chip on" data-source="run" aria-pressed="true" onclick="setLogSource('run')">运行</button>
+            <button class="chip" data-source="console" aria-pressed="false" onclick="setLogSource('console')">启动输出</button>
             <button class="chip on" data-f="all" onclick="setFilter('all',this)">全部</button>
             <button class="chip" data-f="info" onclick="setFilter('info',this)">信息</button>
             <button class="chip" data-f="warn" onclick="setFilter('warn',this)">警告</button>
@@ -348,7 +351,7 @@ svg.ic{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.7;str
             <button class="btn sm" onclick="sendInput()"><svg class="ic"><use href="#i-send"/></svg>发送</button>
           </div>
           <div class="term-foot">
-            <span class="hint" id="logHint">每 1.5 秒自动刷新</span>
+            <span class="hint" id="logHint">正在读取日志</span>
             <button class="chip on" id="autoBtn" onclick="toggleAuto()">自动滚动</button>
           </div>
         </div>
@@ -375,7 +378,7 @@ svg.ic{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.7;str
 <div class="toasts" id="toasts"></div>
 
 <script>
-let S={running:false,external:false,pct:0}, filter='all', autoScroll=true, lastLog='', busy=false;
+let S={running:false,external:false,connected:false,lastRc:null,pct:0}, filter='all', autoScroll=true;
 const $=id=>document.getElementById(id);
 
 function toast(msg,type='ok'){
@@ -400,7 +403,29 @@ async function pollApi(path){
   try{return await api(path,{signal:ctrl.signal})}
   finally{clearTimeout(timer)}
 }
-let pollingStatus=false, pollingLogs=false, lastLogView=null;
+let pollingStatus=false, pollingLogs=false, logData=null, lastLogView=null, logSource=null;
+let refreshTimer, refreshing=false, refreshAgain=false;
+
+function refreshInterval(){
+  if(document.hidden)return 15000;
+  return S.connected&&(S.running||S.external)?1500:5000;
+}
+function scheduleRefresh(delay){
+  clearTimeout(refreshTimer);
+  refreshTimer=setTimeout(refreshConsole,delay);
+}
+async function refreshConsole(){
+  clearTimeout(refreshTimer);
+  if(refreshing){refreshAgain=true;return;}
+  refreshing=true;
+  try{await Promise.all([poll(),loadLogs()]);}
+  finally{
+    refreshing=false;
+    const delay=refreshAgain&&!document.hidden?0:refreshInterval();
+    refreshAgain=false;
+    scheduleRefresh(delay);
+  }
+}
 
 function setBusyUI(){
   const blocked=S.running;
@@ -414,30 +439,30 @@ function setBusyUI(){
   else if(S.external){pill.classList.add('busy');txt.textContent='外部实例运行中';}
   else{txt.textContent='空闲 · 就绪';}
   $('notice').classList.toggle('show',S.external&&!S.running);
-  if(S.external&&!S.running)$('noticeText').textContent='检测到另一个刷课实例正在写入日志。为避免平台「多终端登录」互相顶号，从这里启动任务时会先二次确认；本页当前为只读监控。';
+  if(S.external&&!S.running)$('noticeText').textContent='检测到另一个任务正在运行。为避免同时操作同一账号，启动新任务前会再次确认。';
 }
 async function poll(){
   if(pollingStatus)return;
   pollingStatus=true;
   const s=await pollApi('/api/status');
   pollingStatus=false;
-  if(s.__err||s.error){
+  S.connected=!s.__err&&!s.error;
+  if(!S.connected){
     $('statusText').textContent='服务未连接';$('statusPill').className='pill off';
     $('heroTitle').textContent='本地服务未启动';
-    $('heroDesc').textContent='请双击桌面的学习通自动化助手.bat 启动控制台，然后刷新本页。';
+    $('heroDesc').textContent='请打开桌面的「学习通自动化助手」快捷方式，或在项目目录运行 webui.bat。';
     $('notice').classList.add('show');
     $('noticeText').textContent='连接本地控制台后即可使用任务按钮。';
     document.querySelectorAll('[data-run]').forEach(b=>b.disabled=true);
     $('btnMain').disabled=true;return;
   }
-  S.running=!!s.running;S.external=!!s.external;
-  $('ver').textContent='v'+(s.version||'1.3.4');
+  S.running=!!s.running;S.external=!!s.external;S.lastRc=s.last_rc;
+  if(s.version)$('ver').textContent='v'+s.version;
   $('addr').textContent='127.0.0.1:'+(s.port||'');
   $('sTask').textContent=s.running?s.label:'—';
   $('sRun').textContent=s.running?'运行中':(s.external?'外部运行中':'空闲');
   $('sPid').textContent=s.running?(s.pid||'—'):'—';
   $('sLog').textContent=s.log_file||'—';
-  $('logName').textContent=s.log_file||'run_*.log';
   const p=s.progress||{cur:0,total:0,pct:0};
   S.pct=p.pct||0;
   $('barFill').style.width=S.pct+'%';
@@ -445,21 +470,40 @@ async function poll(){
   $('barLabel').textContent=p.total?`进度 ${p.cur}s / ${p.total}s`:'当前进度';
   $('sTime').innerHTML=(p.total?(p.cur/60).toFixed(0):'0')+'<small>/ '+(p.total?(p.total/60).toFixed(0):'0')+' 分钟</small>';
   if(S.running){$('heroTitle').textContent=s.label+' 进行中';$('heroDesc').textContent='任务由本控制台启动，日志实时更新中。运行期间请不要关闭或最小化浏览器窗口。';}
-  else if(S.external){$('heroTitle').textContent='已有实例正在刷课';$('heroDesc').textContent='控制台正在只读监控外部实例的日志与进度，不会干扰它。';}
+  else if(S.external){$('heroTitle').textContent='另一个任务正在运行';$('heroDesc').textContent='当前显示外部任务的日志与进度。';}
   else{$('heroTitle').textContent='等待开始';$('heroDesc').textContent='选择下方任务即可开始自动学习，运行期间请保持浏览器窗口可见。';}
   setBusyUI();
+  renderLogs();
 }
 async function loadLogs(){
   if(pollingLogs)return;
   pollingLogs=true;
-  const d=await pollApi('/api/logs?n=260');
+  const after=logData&&logData.revision?'&after='+encodeURIComponent(logData.revision):'';
+  const d=await pollApi('/api/logs?n=260'+after);
   pollingLogs=false;
-  if(!Array.isArray(d.lines))return;
-  if(lastLogView&&lastLogView.file===d.file&&lastLogView.filter===filter&&
-     lastLogView.lines.length===d.lines.length&&lastLogView.lines.every((line,i)=>line===d.lines[i]))return;
+  if(Array.isArray(d.lines))logData=d;
+  renderLogs();
+}
+function renderLogs(){
+  if(!logData)return;
+  const consoleLines=logData.console||[];
+  const showConsole=consoleLines.length&&(!logData.file||(!S.running&&!S.external&&S.lastRc));
+  const source=logSource||(showConsole?'console':'run');
+  const lines=source==='console'?consoleLines:logData.lines;
+  const name=source==='console'?'启动输出':logData.file||'run_*.log';
+  $('logName').textContent=name;
+  $('logHint').textContent=lines.length+' 行 · '+refreshInterval()/1000+' 秒刷新';
+  document.querySelectorAll('[data-source]').forEach(b=>{
+    const selected=b.dataset.source===source;
+    b.classList.toggle('on',selected);
+    b.setAttribute('aria-pressed',String(selected));
+  });
+  if(lastLogView&&lastLogView.name===name&&lastLogView.filter===filter&&
+     (lastLogView.lines===lines||
+      (lastLogView.lines.length===lines.length&&lastLogView.lines.every((line,i)=>line===lines[i]))))return;
   const body=$('logBody');const atBottom=body.scrollHeight-body.scrollTop-body.clientHeight<60;
   const frag=document.createDocumentFragment();
-  d.lines.forEach((raw,i)=>{
+  lines.forEach((raw,i)=>{
     const line=raw.replace(/\s+$/,'');
     let cls='';
     if(/\[ERROR\]|\[CRITICAL\]|错误|失败|异常/.test(line))cls='err';
@@ -476,11 +520,11 @@ async function loadLogs(){
     row.appendChild(n);row.appendChild(c);frag.appendChild(row);
   });
   body.replaceChildren(frag);
-  lastLogView={file:d.file,filter,lines:d.lines};
+  lastLogView={name,filter,lines};
   if(autoScroll||atBottom)body.scrollTop=body.scrollHeight;
-  $('logHint').textContent=(d.lines.length||0)+' 行 · 每 1.5 秒刷新';
 }
-function setFilter(f,btn){filter=f;document.querySelectorAll('.chip[data-f]').forEach(b=>b.classList.toggle('on',b===btn));loadLogs()}
+function setLogSource(source){logSource=source;renderLogs()}
+function setFilter(f,btn){filter=f;document.querySelectorAll('.chip[data-f]').forEach(b=>b.classList.toggle('on',b===btn));renderLogs()}
 function toggleAuto(){autoScroll=!autoScroll;$('autoBtn').classList.toggle('on',autoScroll);$('autoBtn').textContent=autoScroll?'自动滚动':'滚动已暂停'}
 
 let runBusy=false;
@@ -494,12 +538,12 @@ async function run(cmd,force){
   try{
     const r=await post('/api/run',{cmd,force:!!force});
     toast(r.message||(r.ok?'已启动':'启动失败'),r.ok?'ok':'bad');
-    if(r.ok)setTimeout(()=>{poll();loadLogs()},600);
+    if(r.ok)setTimeout(refreshConsole,600);
   }finally{runBusy=false}
 }
 async function stopJob(){
   confirmBox('停止任务','将强制结束当前刷课任务及关联的浏览器进程。确定停止吗？',async()=>{
-    const r=await post('/api/stop');toast(r.message,r.ok?'ok':'bad');setTimeout(poll,500);
+    const r=await post('/api/stop');toast(r.message,r.ok?'ok':'bad');setTimeout(refreshConsole,500);
   });
 }
 async function sendInput(){
@@ -637,7 +681,7 @@ async function startPicked(force){
   if(r.ok){
     toast(r.message||'已启动');
     closeModal();
-    setTimeout(()=>{poll();loadLogs()},700);
+    setTimeout(refreshConsole,700);
     return;
   }
   if(!force&&/顶号|外部|运行/.test(r.message||'')){
@@ -696,7 +740,11 @@ async function reports(){
   modal('完成报告',box,btn('关闭',closeModal,'ghost'));
 }
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal()});
-poll();loadLogs();setInterval(()=>{poll();loadLogs()},1500);
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden)scheduleRefresh(refreshInterval());
+  else refreshConsole();
+});
+refreshConsole();
 </script>
 </body>
 </html>

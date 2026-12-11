@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """日志：控制台 + 文件双通道（自动脱敏 API Key / 手机号）。"""
 import logging
+import os
 import re
 import sys
 from datetime import datetime
@@ -30,11 +31,15 @@ class MaskFilter(logging.Filter):
         return True
 
 
-def setup_logging(log_dir, level="INFO"):
+def new_run_log(log_dir):
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    return Path(log_dir).resolve() / f"run_{timestamp}_{os.getpid()}.log"
+
+
+def setup_logging(log_dir, level="INFO", *, logfile=None):
+    logfile = new_run_log(log_dir) if logfile is None else Path(logfile)
     log_path = Path(log_dir)
     log_path.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    logfile = log_path / f"run_{ts}.log"
 
     logger = logging.getLogger("cxlab")
     logger.setLevel(getattr(logging, str(level).upper(), logging.INFO))

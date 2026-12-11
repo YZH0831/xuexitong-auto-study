@@ -9,9 +9,11 @@
 """
 import argparse
 import re
+from pathlib import Path
 
 from cxlab.config import load_config
-from cxlab.logutil import setup_logging
+from cxlab.logutil import new_run_log, setup_logging
+from cxlab.run_activity import register_run
 from cxlab.runner import Runner
 
 
@@ -68,12 +70,14 @@ def main():
     if args.headless:
         cfg["browser"]["headless"] = True
 
-    log = setup_logging(cfg.log_dir, cfg.log_level)
+    logfile = new_run_log(cfg.log_dir)
+    log = setup_logging(cfg.log_dir, cfg.log_level, logfile=logfile)
     log.info("=" * 60)
     log.info(f"学习通自动学习程序启动 | 课程关键词: {cfg.course.name_contains or cfg.course.url}")
     log.info(f"运行模式: {'DRY-RUN(仅扫描)' if args.dry_run else '正式运行'}")
     log.info("=" * 60)
-    return Runner(cfg, log, args).run()
+    with register_run(Path(__file__).resolve().parent, logfile):
+        return Runner(cfg, log, args).run()
 
 
 if __name__ == "__main__":

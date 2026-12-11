@@ -1,28 +1,29 @@
 @echo off
-chcp 936 >nul
+setlocal EnableExtensions DisableDelayedExpansion
+chcp 936 >nul 2>&1
 title 学习通自动化助手
-cd /d "%~dp0"
+if /i "%~1"=="--help" goto help
+if /i "%~1"=="-h" goto help
+if /i "%~1"=="/?" goto help
 
-set "PY=.venv\Scripts\python.exe"
-if not exist "%PY%" (
-  echo [!] 还没安装运行环境，请先双击 setup.bat
-  pause
+set "DIRECT=1"
+if "%~1"=="" set "DIRECT=0"
+if /i "%~1"=="menu" set "DIRECT=0"
+pushd "%~dp0" 2>nul
+if errorlevel 1 (
+  echo [错误] 无法进入项目目录："%~dp0"
+  if "%DIRECT%"=="0" pause
   exit /b 1
 )
 
+set "PY=.venv\Scripts\python.exe"
 set "RC=0"
-set "DIRECT=0"
-if /i "%~1"=="run"   set "DIRECT=1"
-if /i "%~1"=="dry"   set "DIRECT=1"
-if /i "%~1"=="quiz"  set "DIRECT=1"
-if /i "%~1"=="video" set "DIRECT=1"
-if /i "%~1"=="pick"  set "DIRECT=1"
-if /i "%~1"=="list"  set "DIRECT=1"
-if /i "%~1"=="key"   set "DIRECT=1"
-if /i "%~1"=="tiku"  set "DIRECT=1"
-if /i "%~1"=="doctor"  set "DIRECT=1"
-if /i "%~1"=="relogin" set "DIRECT=1"
-if /i "%~1"=="webui"   set "DIRECT=1"
+if /i "%~1"=="webui" goto webui
+if not exist "%PY%" goto missing
+"%PY%" -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>&1
+if errorlevel 1 goto missing
+if "%DIRECT%"=="0" goto menu
+
 if /i "%~1"=="run"   goto run
 if /i "%~1"=="dry"   goto dry
 if /i "%~1"=="quiz"  goto quiz
@@ -33,12 +34,14 @@ if /i "%~1"=="key"   goto setkey
 if /i "%~1"=="tiku"  goto settiku
 if /i "%~1"=="doctor"  goto doctor
 if /i "%~1"=="relogin" goto relogin
-if /i "%~1"=="webui"   goto webui
+echo [错误] 未知命令。使用 start.bat --help 查看命令。
+set "RC=2"
+goto done
 
 :menu
 set "VER="
 if exist "VERSION" set /p VER=<VERSION
-if not defined VER set "VER=1.3.1"
+if not defined VER set "VER=1.3.2"
 set "LLMSTAT="
 set "LLMTIP="
 for /f "delims=" %%S in ('"%PY%" tools\set_key_gui.py --status-line 2^>nul') do (
@@ -70,34 +73,30 @@ echo ============================================================
 echo    提示：运行时会弹出浏览器窗口，需要时用学习通 APP 扫码登录；
 echo          运行期间不要关闭或最小化该窗口。
 echo ============================================================
-set /p opt=请输入序号后回车：
-if not defined opt goto end
-
-if "%opt%"=="1" goto dry
-if "%opt%"=="2" goto run
-if "%opt%"=="3" goto vid
-if "%opt%"=="4" goto quiz
-if "%opt%"=="5" goto pick
-if "%opt%"=="6" goto list
-if "%opt%"=="7" goto rep
-if "%opt%"=="8" goto cfg
-if "%opt%"=="9" goto relogin
-if /i "%opt%"=="k" goto setkey
-if /i "%opt%"=="t" goto settiku
-if /i "%opt%"=="w" goto webui
-if /i "%opt%"=="d" goto doctor
-if "%opt%"=="0" goto end
-goto menu
+choice /c 123456789KTWD0 /n /m "请按对应按键选择："
+set "OPT=%ERRORLEVEL%"
+if "%OPT%"=="1" goto dry
+if "%OPT%"=="2" goto run
+if "%OPT%"=="3" goto vid
+if "%OPT%"=="4" goto quiz
+if "%OPT%"=="5" goto pick
+if "%OPT%"=="6" goto list
+if "%OPT%"=="7" goto rep
+if "%OPT%"=="8" goto cfg
+if "%OPT%"=="9" goto relogin
+if "%OPT%"=="10" goto setkey
+if "%OPT%"=="11" goto settiku
+if "%OPT%"=="12" goto webui
+if "%OPT%"=="13" goto doctor
+set "RC=0"
+goto done
 
 :dry
 echo.
 echo === 试运行：扫描结构（可能需要扫码登录） ===
 "%PY%" main.py --config config.yaml --dry-run
 set "RC=%ERRORLEVEL%"
-echo.
-pause
-if "%DIRECT%"=="1" exit /b %RC%
-goto menu
+goto command_done
 
 :run
 echo.
@@ -107,30 +106,21 @@ if errorlevel 1 echo    [提示] 大模型未启用 —— 答不出的题走题库/搜题/兜底推理
 echo === 正式运行 ===
 "%PY%" main.py --config config.yaml
 set "RC=%ERRORLEVEL%"
-echo.
-pause
-if "%DIRECT%"=="1" exit /b %RC%
-goto menu
+goto command_done
 
 :vid
 echo.
 echo === 只刷视频/音频 ===
 "%PY%" main.py --config config.yaml --only video
 set "RC=%ERRORLEVEL%"
-echo.
-pause
-if "%DIRECT%"=="1" exit /b %RC%
-goto menu
+goto command_done
 
 :quiz
 echo.
 echo === 只做章节测验 ===
 "%PY%" main.py --config config.yaml --only quiz
 set "RC=%ERRORLEVEL%"
-echo.
-pause
-if "%DIRECT%"=="1" exit /b %RC%
-goto menu
+goto command_done
 
 :pick
 echo.
@@ -140,20 +130,14 @@ echo   步骤2：选择课时范围（1=全部 2=统一指定 3=逐门指定）
 echo   步骤3：确认执行计划
 "%PY%" main.py --config config.yaml --pick
 set "RC=%ERRORLEVEL%"
-echo.
-pause
-if "%DIRECT%"=="1" exit /b %RC%
-goto menu
+goto command_done
 
 :list
 echo.
 echo === 我的课程 ===
 "%PY%" main.py --config config.yaml --list-courses
 set "RC=%ERRORLEVEL%"
-echo.
-pause
-if "%DIRECT%"=="1" exit /b %RC%
-goto menu
+goto command_done
 
 :rep
 if not exist output mkdir output
@@ -172,10 +156,7 @@ if exist "state\storage_state.json" (
 ) else (
   echo 当前没有已保存的登录态。
 )
-echo.
-pause
-if "%DIRECT%"=="1" exit /b %RC%
-goto menu
+goto command_done
 
 :setkey
 echo.
@@ -189,9 +170,9 @@ if errorlevel 1 (
   echo     可改用命令行：
   echo     .venv\Scripts\python.exe tools\set_key_gui.py --set-key sk-你的密钥
   echo.
-  pause
+  if "%DIRECT%"=="0" pause
 )
-if "%DIRECT%"=="1" exit /b %RC%
+if "%DIRECT%"=="1" goto done
 goto menu
 
 :settiku
@@ -205,9 +186,9 @@ if errorlevel 1 (
   echo [!] 没能打开图形界面，可改用命令行：
   echo     .venv\Scripts\python.exe tools\tiku_gui.py --show
   echo.
-  pause
+  if "%DIRECT%"=="0" pause
 )
-if "%DIRECT%"=="1" exit /b %RC%
+if "%DIRECT%"=="1" goto done
 goto menu
 
 :doctor
@@ -215,16 +196,42 @@ echo.
 echo === 环境自检 ===
 "%PY%" tools\doctor.py
 set "RC=%ERRORLEVEL%"
-echo.
-pause
-if "%DIRECT%"=="1" exit /b %RC%
-goto menu
+goto command_done
 
 :webui
-call "%~dp0webui.bat"
+if "%DIRECT%"=="1" (
+  call "webui.bat" --open
+) else (
+  call "webui.bat"
+)
 set "RC=%ERRORLEVEL%"
-if "%DIRECT%"=="1" exit /b %RC%
+if "%DIRECT%"=="1" goto done
 goto menu
 
-:end
-exit /b 0
+:command_done
+if "%DIRECT%"=="1" goto done
+echo.
+pause
+goto menu
+
+:missing
+echo [错误] 项目虚拟环境缺失或无法启动，请运行 setup.bat。
+set "RC=1"
+if "%DIRECT%"=="0" pause
+
+:done
+popd
+endlocal & exit /b %RC%
+
+:help
+echo 用法：start.bat [命令]
+echo   menu         打开交互菜单
+echo   doctor       运行环境自检
+echo   webui        打开本地控制台
+echo   dry          试运行
+echo   run          正式运行
+echo   video / quiz 只执行对应任务
+echo   pick / list  选择课程或列出课程
+echo   key / tiku   打开配置窗口
+echo   relogin      清除已保存的登录状态
+endlocal & exit /b 0

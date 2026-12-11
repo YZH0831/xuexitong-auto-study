@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import urllib.request
 from pathlib import Path
@@ -39,6 +40,20 @@ def check_deps():
             add(OK, f"依赖 {name}", ver or "已安装")
         except Exception:  # noqa: BLE001
             add(BAD, f"依赖 {name} 缺失", "运行 setup.bat 或 pip install -r requirements.txt")
+
+    try:
+        check = subprocess.run(
+            [sys.executable, "-m", "pip", "check"], capture_output=True, text=True,
+            errors="replace", timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        add(BAD, "无法检查依赖版本", str(exc))
+        return
+    if check.returncode:
+        message = (check.stdout or check.stderr).strip()
+        add(BAD, "依赖版本检查失败", message or f"pip check 退出码 {check.returncode}")
+    else:
+        add(OK, "依赖版本兼容")
 
 
 def check_browser():
@@ -147,6 +162,8 @@ def check_playwright_driver():
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     print("=" * 60)
     print(" 学习通自动化助手 · 环境自检")
     print("=" * 60)

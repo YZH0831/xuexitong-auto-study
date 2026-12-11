@@ -2,6 +2,30 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [1.3.2] - 2026-12-11
+
+这版不改业务逻辑，专修「双击入口 / 环境损坏 / 分发包」这条链路：控制台启动改为
+同步就绪、环境坏了能自动修复、分发包补回 `webui.bat`。
+
+### 优化与修复
+
+- **Web 控制台启动重构**：新增 `launch_console()` / `launch_locked()` 供批处理同步调用，
+  用文件锁防止多个入口并发抢启动，确认本地服务和窗口就绪后才返回；等待端口时增加子进程
+  状态判断，子进程提前退出立即报错而非干等超时。端口探测改用 `http.client` 并收窄异常捕获，
+  端口范围统一为 `CONSOLE_PORTS`（8765–8784）；新增 `ConsoleServer`，Windows 下用
+  `SO_EXCLUSIVEADDRUSE` 独占端口防止重复监听；Edge 启动失败改为打印错误，不再静默跳过。
+- **入口脚本工程化**：`setup.bat` / `start.bat` / `webui.bat` / 桌面入口统一用
+  `EnableExtensions DisableDelayedExpansion` + `pushd/popd` 并透传退出码。
+  `setup.bat` 重写：已有 `.venv` 会先探测可用性、坏则原地修复而非跳过；pip 缺失用
+  `ensurepip` 恢复；安装源改为官方源优先、清华镜像兜底；新增 `--no-pause` 参数供自动修复调用。
+  `start.bat` 新增 `--help` 与未知命令校验，菜单输入改用 `choice` 按键直选，区分「直接命令跑完退出」
+  与「菜单模式跑完返回」。`webui.bat` 无参数走 `--launch` 同步启动，环境缺失时询问后自动调用
+  `setup.bat --no-pause` 修复。桌面入口去掉硬编码用户路径，改为 `CX_ASSISTANT_PROJECT`
+  环境变量优先、放项目目录可直接运行、默认 `%USERPROFILE%\WorkBuddy\...`。
+- **自检与打包**：`doctor.py` 新增 `pip check` 依赖版本兼容性检查，stdout 用
+  `backslashreplace` 防中文编码崩溃；`tools/package.py` 白名单补上 `webui.bat`
+  （此前分发包漏了它，解压后双击不了控制台）。
+
 ## [1.3.1] - 2026-12-10
 
 ### 优化与修复

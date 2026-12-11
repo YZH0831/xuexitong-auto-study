@@ -6,8 +6,10 @@
 """
 from __future__ import annotations
 
+import errno
 import glob
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -16,7 +18,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -86,6 +87,7 @@ LAST_HIT = time.time()
 APP_TAG = "cx-console"
 WINDOW_TITLE = "学习通自动化助手 · 控制台"
 IDLE_EXIT_S = 30 * 60
+CONSOLE_PORTS = range(8765, 8785)
 
 EDGE_CANDIDATES = (
     Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft/Edge/Application/msedge.exe",
@@ -193,7 +195,7 @@ def safe_console_url(url: str) -> str:
     if not m:
         return ""
     port = int(m.group(1))
-    return u if 8765 <= port <= 8784 else ""
+    return u if port in CONSOLE_PORTS else ""
 
 
 def open_app_window(url: str, wait_s: float = 0.0, allow_launch: bool = True) -> bool:
@@ -245,8 +247,8 @@ def open_app_window(url: str, wait_s: float = 0.0, allow_launch: bool = True) ->
             ])
             print(f"已用独立 profile 打开控制台: {profile}")
             return True
-        except OSError:
-            pass
+        except OSError as exc:
+            print(f"Edge 启动失败：{exc}")
     # 不再调用 webbrowser.open：默认浏览器可能恢复上次会话，表现为"自动弹出学习通"
     return False
 
@@ -256,18 +258,23 @@ def find_running() -> int:
     me = str(ROOT).lower()
 
     def _probe(port: int) -> int:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.35)
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=0.35) as r:
-                d = json.loads(r.read().decode("utf-8"))
-                if d.get("app") == APP_TAG and str(d.get("root", "")).lower() == me:
+            conn.request("GET", "/api/ping")
+            response = conn.getresponse()
+            if response.status == 200:
+                data = json.loads(response.read(8192))
+                if (isinstance(data, dict) and data.get("app") == APP_TAG
+                        and str(data.get("root", "")).lower() == me):
                     return port
-        except Exception:  # noqa: BLE001
+        except (OSError, ValueError, http.client.HTTPException):
             pass
+        finally:
+            conn.close()
         return 0
 
-    ports = range(8765, 8785)  # 与 pick_port() / safe_console_url() 保持一致
     with ThreadPoolExecutor(max_workers=10) as pool:
-        for port in pool.map(_probe, ports):
+        for port in pool.map(_probe, CONSOLE_PORTS):
             if port:
                 return port
     return 0
@@ -313,16 +320,66 @@ def acquire_instance_mutex() -> bool:
         return True
 
 
-def wait_running_port(timeout: float = 8.0) -> int:
+def wait_running_port(timeout: float = 8.0, process: subprocess.Popen | None = None) -> int:
     """等另一个实例把服务端口绑好，避免它还没起来就误判为没有实例。"""
-    end = time.time() + timeout
+    end = time.monotonic() + timeout
     while True:
         port = find_running()
         if port:
             return port
-        if time.time() >= end:
+        if (process is not None and process.poll() not in (None, 0)) or time.monotonic() >= end:
             return 0
         time.sleep(0.2)
+
+
+def launch_console(no_browser: bool) -> int:
+    """供批处理同步调用，确认本地服务和窗口就绪后再返回。"""
+    import msvcrt
+
+    try:
+        if not HTML.is_file():
+            print(f"[错误] 控制台页面缺失：{HTML}")
+            return 1
+        LOGS.mkdir(exist_ok=True)
+        with (LOGS / "webui_launch.lock").open("a+b") as lock:
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            except OSError:
+                print("[错误] 另一个控制台入口仍在启动，请稍后重试。")
+                return 1
+            return launch_locked(no_browser)
+    except OSError as exc:
+        print(f"[错误] 无法启动控制台：{exc}")
+        return 1
+
+
+def launch_locked(no_browser: bool) -> int:
+    port = find_running()
+    boot_log = LOGS / "webui_boot.log"
+    if not port:
+        with boot_log.open("ab") as log:
+            process = subprocess.Popen(
+                [sys.executable, "-u", str(Path(__file__).resolve()), "--no-browser"],
+                cwd=ROOT, env=_child_env(), stdin=subprocess.DEVNULL,
+                stdout=log, stderr=subprocess.STDOUT, **_win_flags(),
+            )
+        port = wait_running_port(process=process)
+        if not port:
+            rc = process.poll()
+            detail = "等待本地服务超时" if rc is None else f"后台进程退出，退出码 {rc}"
+            print(f"[错误] {detail}。启动日志：{boot_log}")
+            return 1
+
+    url = f"http://127.0.0.1:{port}"
+    if no_browser:
+        print(f"控制台地址：{url}")
+        return 0
+    if focus_window():
+        return 0
+    if open_app_window(url) and wait_for_window(6.0):
+        return 0
+    print(f"[错误] Edge 控制台窗口未就绪。可手动打开：{url}")
+    return 1
 
 
 def idle_watchdog():
@@ -400,9 +457,9 @@ def parse_progress(lines: list[str]) -> dict:
 
 def version() -> str:
     try:
-        return (ROOT / "VERSION").read_text(encoding="utf-8").strip() or "1.3.1"
+        return (ROOT / "VERSION").read_text(encoding="utf-8").strip() or "1.3.2"
     except OSError:
-        return "1.3.1"
+        return "1.3.2"
 
 
 def status_payload() -> dict:
@@ -812,15 +869,22 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": "not found"}, 404)
 
 
-def pick_port(start: int = 8765) -> int:
-    for port in range(start, start + 20):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            try:
-                s.bind(("127.0.0.1", port))
-                return port
-            except OSError:
-                continue
-    raise RuntimeError("8765-8784 端口都被占用")
+class ConsoleServer(ThreadingHTTPServer):
+    def server_bind(self):
+        if os.name == "nt":
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def bind_console_server() -> ThreadingHTTPServer:
+    for port in CONSOLE_PORTS:
+        try:
+            return ConsoleServer(("127.0.0.1", port), Handler)
+        except OSError as exc:
+            if exc.errno not in (errno.EADDRINUSE, errno.EACCES, 10048, 10013):
+                raise
+    raise OSError("8765-8784 没有可用端口")
 
 
 def main() -> int:
@@ -861,8 +925,12 @@ def main() -> int:
                 # 持锁者是我，但窗口不在（上次窗口被关、服务残留）→ 补开
                 open_app_window(url)
         return 0
-    port = pick_port()
-    SERVER = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    try:
+        SERVER = bind_console_server()
+    except OSError as exc:
+        print(f"[错误] 控制台服务无法监听：{exc}")
+        return 1
+    port = SERVER.server_address[1]
     url = f"http://127.0.0.1:{port}"
     print("=" * 58)
     print("  学习通自动化助手 · 控制台已启动")
@@ -884,4 +952,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    exit_code = launch_console("--no-browser" in sys.argv) if "--launch" in sys.argv else main()
+    raise SystemExit(exit_code)

@@ -72,8 +72,7 @@ document:
 
 # ========== 章节测验 ==========
 quiz:
-  on_unknown: pause             # 题库没有答案时：pause=暂停等你在浏览器里手工答 | skip=跳过 | submit_blank=直接交
-  pause_timeout_s: 900          # 人工答题等待时长(秒)
+  on_unknown: skip              # 大模型补答后仍无法确认时，保留未完成状态并跳过提交
   max_attempts: 1               # 提交次数；部分测验允许多次作答，酌情调大
   answers_file: "data/answers.json"        # 本地题库（可预先录入题目）
   pool_file: "data/question_pool.json"     # 自动沉淀题库：提交后从结果页回读正确答案写入这里

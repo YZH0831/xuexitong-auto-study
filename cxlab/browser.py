@@ -97,6 +97,11 @@ class BrowserSession:
         """自动接受 alert/confirm/beforeunload 弹窗（学习通常见的离开确认）。"""
         try:
             msg = dialog.message or ""
+            from .popups import unanswered_prompt
+            if unanswered_prompt(msg):
+                dialog.dismiss()
+                self.log.warning("[页面对话框] 发现未完成题目的提示，已取消确认")
+                return
             self.log.info(f"[页面对话框] {dialog.type}: {msg[:60]}")
             if any(k in msg for k in ("多终端登录", "谷歌内核浏览器设备登入")):
                 self.multi_terminal_alert = True
@@ -113,6 +118,7 @@ class BrowserSession:
 
     def _on_new_page(self, page):
         self._known_pages.add(id(page))
+        page.on("dialog", self._on_dialog)
         self.log.info(f"[新标签页] {page.url[:80]}")
 
     # ---------------- 登录态 ----------------

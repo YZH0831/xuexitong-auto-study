@@ -662,6 +662,7 @@ class _QuizEl:
         self.text = text
         self.children = children or {}
         self.counter = counter
+        self.clicked = False
 
     def inner_text(self):
         return self.text
@@ -680,9 +681,13 @@ class _QuizEl:
         return value if isinstance(value, list) else [value]
 
     def get_attribute(self, name):
+        label = self.children.get("label")
+        if name == "class" and label is not None and label.clicked:
+            return "selected"
         return ""
 
     def click(self, timeout=None):
+        self.clicked = True
         if self.counter is not None:
             self.counter["n"] += 1
 

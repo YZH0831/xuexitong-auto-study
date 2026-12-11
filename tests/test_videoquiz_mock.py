@@ -195,14 +195,12 @@ def main():
         got = page.evaluate("() => document.getElementById('result').textContent")
         check("纯div+selected类 → 选中并提交 B", ok and got == "已提交:B", f"ok={ok} 页面={got} {detail}")
 
-        # 5b) 纯 div 选项、点了没有任何状态变化 → 状态「无法观测」。
-        #     不能当成没选中而拒答（那会让这类弹题全部转人工），按点击成功处理——
-        #     与「防交白卷」改动之前的行为一致。
+        # 5b) 纯 div 选项点完后仍没有可核对的状态，须保留未完成。
         page.set_content(STUBBORN_HTML)
         _QUIZ_ATTEMPTS.clear()
         ok, detail = solve_video_quiz(page, log, lambda *a: ("B", 0.9, "mock"), dump_dir=None)
         got = page.evaluate("() => document.getElementById('result').textContent")
-        check("状态无法观测 → 不因看不见而拒答", ok, f"ok={ok} {detail}")
+        check("状态无法观测 → 跳过提交", not ok, f"ok={ok} {detail}")
 
         # 5c) input 存在但被禁用：可观测、却怎么点都选不中 → 必须拒绝提交
         page.set_content(DISABLED_HTML)

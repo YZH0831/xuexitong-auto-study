@@ -11,7 +11,7 @@ import re
 import time
 from pathlib import Path
 
-from .quiz import answer_fits_options, find_answer_options
+from .quiz import _native_option_label, _unanswered_hint, answer_fits_options, find_answer_options
 
 JS_PLAY = """
 (el, rate) => {
@@ -646,8 +646,9 @@ def _read_verdict(root, frame):
 # 再撞见一次。不设上限的话，同一道题会把联网额度（默认 40 次）和大模型额度烧光。
 QUIZ_MAX_ATTEMPTS = 2
 _QUIZ_ATTEMPTS = {}
-# 本轮已被平台判错的弹题（题干前 60 字）：不再自动提交，避免反复交同一个错答案。
+# 本轮已被平台判错的弹题：按完整题干记录，避免反复交同一个错答案。
 _WRONG_STEMS = set()
+POPUP_WRONG_NOTE = "视频弹题已被平台判错"
 # 平台在弹题里给出的判词（12-10 真机确认：答错会直接显示「回答错误」）
 _VERDICT_WRONG = ("回答错误", "答错", "答案错误", "回答有误")
 _VERDICT_RIGHT = ("回答正确", "答对", "答案正确")
@@ -661,9 +662,12 @@ def _option_selected(opt):
 
     - 选项里有 <input>：以 input.checked 为准（可观测、最可靠）。
     - 没有 input：看选项自身 class / aria-checked 上的选中标记；有标记算选中。
-    - 两者都没有：属于「无法判断」，**不能当成没选中**——真实播放器里确实存在
-      不暴露任何选中状态的选项，把它当失败会导致「一律拒答、全部转人工」。
+    - 两者都没有时保留为未确认，避免提交未经核对的答案。
     """
+    try:
+        return bool(opt.is_checked()), True
+    except Exception:  # noqa: BLE001  容器元素没有原生 checked 状态
+        pass
     try:
         inp = opt.query_selector("input")
     except Exception:  # noqa: BLE001
@@ -681,17 +685,13 @@ def _option_selected(opt):
     if cls_tokens & _SELECTED_CLASS_TOKENS:
         return True, True
     try:
-        raw_cls = (opt.get_attribute("class") or "").lower()
-    except Exception:  # noqa: BLE001
-        raw_cls = ""
-    if "selected" in raw_cls or "is-checked" in raw_cls:
-        return True, True
-    try:
         aria = (opt.get_attribute("aria-checked") or "").strip().lower()
     except Exception:  # noqa: BLE001
         aria = ""
     if aria in ("true", "1"):
         return True, True
+    if aria in ("false", "0"):
+        return False, True
     return False, False
 
 
@@ -701,9 +701,10 @@ def _select_option(opt):
     依次尝试 input → label → 选项容器，每点一次就核对一次：
     - 可观测且已选中 → 成功；
     - 可观测但没选中（典型：label 没和 input 关联，点了 input 没反应）→ 换下一种点法；
-    - 无法观测 → 没有证据说它没生效，按成功处理（与改动之前的行为一致），
-      绝不因为「看不见状态」而拒答。
+    - 无法观测 → 尝试下一种写入方式，仍未确认就停止提交。
     """
+    if _option_selected(opt)[0]:
+        return True, ""
     clicked_any = False
     for getter in (
         lambda: opt.query_selector("input"),
@@ -721,11 +722,11 @@ def _select_option(opt):
         except Exception:  # noqa: BLE001
             continue
         clicked_any = True
-        selected, observable = _option_selected(opt)
-        if selected or not observable:
+        selected, _ = _option_selected(opt)
+        if selected:
             return True, ""
     if clicked_any:
-        return False, "能观测到选中状态，但三种点法都没让它变成选中"
+        return False, "已点击但无法确认已选中"
     return False, "选项里找不到可点击的元素"
 
 
@@ -754,14 +755,21 @@ def solve_video_quiz(frame, log, solver, quiz_root=None, dump_dir=None, tag=""):
             if not title:
                 title = _text_of(item)
             options, opt_sel = _query_all(item, VIDEO_QUIZ_OPTION_CANDIDATES)
+            controls = item.query_selector_all("input[type=radio], input[type=checkbox]") or []
+            recovered = False
+            texts = [_text_of(o) for o in options]
+            if len(controls) > len(options):
+                labels = [_native_option_label(control) for control in controls]
+                if len(controls) >= 2 and all(labels):
+                    options, texts, opt_sel = controls, labels, "native input labels"
+                    recovered = True
             if not title or len(options) < 2:
                 _dump_quiz_dom(root, frame, log, dump_dir, tag or "noopt")
                 return False, f"视频弹题题干/选项不完整（选项选择器 {opt_sel or '未命中'}）"
-            texts = [_text_of(o) for o in options]
             inputs = []
             for opt in options:
                 try:
-                    inp = opt.query_selector("input")
+                    inp = opt if recovered else opt.query_selector("input")
                     inputs.append((inp.get_attribute("type") or "").lower() if inp else "")
                 except Exception:  # noqa: BLE001
                     inputs.append("")
@@ -773,20 +781,17 @@ def solve_video_quiz(frame, log, solver, quiz_root=None, dump_dir=None, tag=""):
             # 诊断：真实弹题的选项数可能比选择器命中的多（12-10 真机：页面 5 个选项，
             # 选择器只拿到 4 个 → 大模型只能在 4 个里选，答案必然错）。这里把两边数量
             # 都打出来，对不上就导出 DOM。
-            try:
-                raw_inputs = len(root.query_selector_all(
-                    "input[type=radio], input[type=checkbox]") or [])
-            except Exception:  # noqa: BLE001
-                raw_inputs = 0
+            raw_inputs = len(controls)
             log.info(f"  弹题解析：{len(options)} 个选项（选择器 {opt_sel or '未命中'}，"
                      f"容器内 input {raw_inputs} 个）")
             if raw_inputs and raw_inputs != len(options):
                 log.warning(f"  ⚠ 选项解析可能不全：选择器命中 {len(options)} 个，"
                             f"容器内却有 {raw_inputs} 个 input → 已导出 DOM")
                 _dump_quiz_dom(root, frame, log, dump_dir, tag or "optcount")
+                return False, "视频弹题选项解析不完整，本轮未提交"
             key = title
             if key in _WRONG_STEMS:
-                return False, f"该弹题本轮已被平台判错，不再自动提交：{key[:24]}"
+                return False, f"{POPUP_WRONG_NOTE}，本轮不再自动提交：{key[:24]}"
             # 同一道题失败过就不再反复搜：否则弹题挂在页面上，播放循环会一直重试，
             # 把联网额度（默认 40 次）和大模型额度白白烧光。
             tried = _QUIZ_ATTEMPTS.get(key, 0)
@@ -794,7 +799,8 @@ def solve_video_quiz(frame, log, solver, quiz_root=None, dump_dir=None, tag=""):
                 return False, f"该弹题已尝试 {tried} 次仍失败，不再重复搜：{key[:24]}"
             _QUIZ_ATTEMPTS[key] = tried + 1
             solved_keys.append(key)
-            answer, _conf, _reason = solver(title, opts, qtype)
+            repair = getattr(solver, "repair", solver)
+            answer, _conf, _reason = (repair if recovered else solver)(title, opts, qtype)
             if not answer:
                 return False, f"视频弹题未得到答案：{title[:30]}"
             solved_pairs.append((key, title, str(answer)))
@@ -819,14 +825,22 @@ def solve_video_quiz(frame, log, solver, quiz_root=None, dump_dir=None, tag=""):
                                f"（答案 {answer}）→ 不提交，避免交白卷")
             if not clicked:
                 return False, f"视频弹题答案无法落到选项：{answer}"
+        if _unanswered_hint(frame):
+            return False, "视频弹题有未完成提示，本轮未提交"
         submit, _ = _query_one(root, VIDEO_QUIZ_SUBMIT_CANDIDATES)
         if submit is None:
             submit, _ = _query_one(frame, VIDEO_QUIZ_SUBMIT_CANDIDATES)
         if submit is not None and submit.is_visible():
             submit.click(timeout=3000)
             frame.wait_for_timeout(800)
+        else:
+            return False, "找不到视频弹题提交按钮，本轮未提交"
+        if _unanswered_hint(frame):
+            return False, "视频弹题仍有未完成提示，停止确认"
         cont = None
         for _ in range(4):
+            if _unanswered_hint(frame):
+                return False, "视频弹题仍有未完成提示，停止确认"
             cont, _ = _query_one(root, VIDEO_QUIZ_CONTINUE_CANDIDATES)
             if cont is None:
                 cont, _ = _query_one(frame, VIDEO_QUIZ_CONTINUE_CANDIDATES)
@@ -844,6 +858,8 @@ def solve_video_quiz(frame, log, solver, quiz_root=None, dump_dir=None, tag=""):
         waited = 0.0
         extra_clicks = 0
         for _ in range(25):
+            if _unanswered_hint(frame):
+                return False, "视频弹题仍有未完成提示，停止确认"
             still, _ = _query_one(frame, VIDEO_QUIZ_ROOT_CANDIDATES)
             if still is None:
                 gone = True
@@ -885,7 +901,7 @@ def solve_video_quiz(frame, log, solver, quiz_root=None, dump_dir=None, tag=""):
                             log.debug(f"  on_wrong 回调异常（忽略）: {str(exc)[:60]}")
             if verdict == "wrong":
                 log.warning("  平台判定「回答错误」→ 该题本轮不再自动提交（已导出 DOM）")
-                return False, "视频弹题回答错误（平台未受理），已导出 DOM 供核对正确答案"
+                return False, f"{POPUP_WRONG_NOTE}，已导出 DOM 供核对"
             if verdict == "right":
                 log.warning("  平台判定「回答正确」但弹层仍在 → 可能还差一次「继续学习」点击")
                 return False, "视频弹题平台已判对但弹层未消失（可能需要再点继续学习）"
@@ -907,7 +923,8 @@ def tick_video_overlays(page, log, quiz_solver=None, dump_dir=None):
     返回：
       continue    — 已点击批注的“继续学习”
       quiz_solved — 弹题已自动作答
-      quiz        — 检测到视频互动题但联网/大模型均未答出（转人工）
+      quiz_wrong  — 平台已明确判错，本轮结束该任务点
+      quiz        — 弹题尚未完成，本轮跳过此任务点
       ""          — 无覆盖层
     """
     frames = []
@@ -935,9 +952,11 @@ def tick_video_overlays(page, log, quiz_solver=None, dump_dir=None):
                     )
                     if ok:
                         return "quiz_solved"
-                    log.warning(f"  {detail} → 联网/大模型均未答出，转人工")
+                    log.warning(f"  {detail} → 跳过此任务点")
+                    if detail.startswith(POPUP_WRONG_NOTE):
+                        return "quiz_wrong"
                 else:
-                    log.warning("  检测到视频弹题（联网搜题与大模型均不可用）→ 转人工")
+                    log.warning("  检测到视频弹题，答题来源不可用，本轮跳过此任务点")
                 return "quiz"
         except Exception:  # noqa: BLE001
             continue
@@ -1001,6 +1020,20 @@ def build_popup_solver(session, cfg, log, llm=None):
         except Exception as exc:  # noqa: BLE001
             log.debug(f"  弹题答案入库失败（忽略）: {str(exc)[:60]}")
 
+    def _model_answer(stem, options, qtype):
+        if llm is not None:
+            try:
+                ans, conf, reason = llm.solve(stem, options, qtype)
+                llm_config = cfg.quiz.get("llm") or {}
+                if (conf >= float(llm_config.get("min_confidence", 0.55) or 0)
+                        and answer_fits_options(ans, options, qtype)):
+                    log.info(f"  视频弹题大模型作答：{stem[:24]}… → {ans}")
+                    _remember(stem, ans, qtype, "llm")
+                    return ans, conf, reason
+            except Exception as exc:  # noqa: BLE001
+                log.warning(f"  视频弹题大模型异常: {type(exc).__name__}")
+        return None, 0.0, "大模型未给出可核对答案"
+
     def solver(stem, options, qtype="single"):
         # ⓪ 本地题库：最快、零额度，同一道弹题第二次遇到直接命中
         if bank is not None:
@@ -1050,16 +1083,7 @@ def build_popup_solver(session, cfg, log, llm=None):
             except Exception as exc:  # noqa: BLE001
                 log.warning(f"  视频弹题联网搜题异常（转大模型）: {str(exc)[:80]}")
         # ② 大模型兜底
-        if llm is not None:
-            try:
-                ans, conf, reason = llm.solve(stem, options, qtype)
-                if answer_fits_options(ans, options, qtype):
-                    log.info(f"  视频弹题大模型作答：{stem[:24]}… → {ans}")
-                    _remember(stem, ans, qtype, "llm")
-                    return ans, conf, reason
-            except Exception as exc:  # noqa: BLE001
-                log.warning(f"  视频弹题大模型异常: {str(exc)[:80]}")
-        return None, 0.0, "联网搜题与大模型均未得出答案"
+        return _model_answer(stem, options, qtype)
 
     def _on_wrong(stem, answer):
         """平台判错：把这条（未验证）答案从题库删掉，别让它下次又被直接命中。"""
@@ -1073,6 +1097,7 @@ def build_popup_solver(session, cfg, log, llm=None):
             log.debug(f"  删除题库错答失败（忽略）: {str(exc)[:60]}")
 
     solver.on_wrong = _on_wrong
+    solver.repair = _model_answer
 
     parts = []
     if bank is not None:
@@ -1305,8 +1330,10 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
                 _kick(el, rate, frame, log)
             elif overlay == "quiz_solved":
                 _kick(el, rate, frame, log)
+            elif overlay == "quiz_wrong":
+                return "failed", f"{POPUP_WRONG_NOTE}，本轮跳过此任务点"
             elif overlay == "quiz":
-                return "manual", "视频弹题出现，需本地助手/人工作答"
+                return "failed", "视频弹题未完成，本轮跳过此任务点"
 
         # 平台规则：观看时「不可离开或将页面最小化」；后台运行可能导致不计时
         hidden_now = False

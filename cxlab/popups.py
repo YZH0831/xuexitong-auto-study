@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """弹窗与风控看门狗：自动关闭已知弹窗，遇验证码/风控页暂停等待人工处理。"""
+import re
 import time
 
 RISK_URL_KEYS = ["antispider", "verify", "captcha", "riskcontrol", "9010"]
@@ -16,6 +17,23 @@ DIALOG_SELECTORS = [
 CLOSE_TEXTS = ["我知道了", "知道了", "继续学习", "稍后再说", "暂不", "关闭", "取消", "忽略", "跳过", "以后再说"]
 DANGER_TEXTS = ["提交", "交卷", "确认提交", "确定放弃"]
 RISK_WAIT_S = 900
+_UNANSWERED_PROMPT = re.compile(
+    r"(?:还有|仍有|尚有|存在|剩余|有)\s*(?:[1-9]\d*\s*(?:道|个)?\s*)?"
+    r"(?:题目|小题|题)?\s*(?:没(?:有)?(?:做完|答完|作答|完成)|未(?:作答|完成|答题|回答|答))"
+    r"|(?:部分|以下)?(?:题目|试题|答题|作答)\s*(?:尚未|未|没有|没)(?:作答|完成|做完|答完|回答)"
+    r"|(?:未作答|尚未作答|未完成)\s*(?:的)?\s*(?:题目|小题)"
+    r"|请(?:先|在提交前)\s*(?:完成(?:所有题目|答题|全部题目|作答)|答完(?:所有|全部)?(?:题目)?|作答)"
+    r"|请答完再提交"
+)
+
+
+def unanswered_prompt(text):
+    """识别要求先答完再提交的页面提示。"""
+    content = text.strip() if isinstance(text, str) else ""
+    match = _UNANSWERED_PROMPT.search(content)
+    if match:
+        return match.group(0)
+    return content if content in ("未作答", "尚未作答", "题没做完", "题目没做完", "未完成答题") else ""
 
 # 单次 JS 调用完成弹窗探测（替代逐个选择器的 CDP 往返）
 JS_DIALOGS = r"""
@@ -130,7 +148,7 @@ class PopupGuard:
                 continue
             if c.get("hasInput"):
                 continue          # 含输入框的弹窗（登录、验证码、答题）一律不碰
-            if any(t in text for t in DANGER_TEXTS):
+            if unanswered_prompt(text) or any(t in text for t in DANGER_TEXTS):
                 self.log.info(f"[弹窗] 保留不点（含提交/交卷语义）: {text[:40]}")
                 continue
             if self._click_close(page):

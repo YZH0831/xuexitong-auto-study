@@ -60,6 +60,9 @@ class El:
     def is_enabled(self):
         return True
 
+    def is_checked(self):
+        return bool(self.clicked)
+
     def click(self, **k):
         self.clicked += 1
 
@@ -75,8 +78,8 @@ class El:
     def get_attribute(self, name, *a, **k):
         return self.letter if name in ("data", "value") else None
 
-    def evaluate(self, *a, **k):
-        return self.text
+    def evaluate(self, script, *a, **k):
+        return None if script == Q.JS_READ_RECORDED else self.text
 
     def scroll_into_view_if_needed(self, *a, **k):
         return None
@@ -114,7 +117,7 @@ QS = [
 # 屏蔽外部依赖
 Q.extract_questions = lambda page, log: QS
 Q.decode_font_texts = lambda *a, **k: None
-Q.submit_quiz = lambda page, log, humanizer=None: True
+Q.submit_quiz = lambda page, log, humanizer=None, *, ready=None: ready()
 Q.read_result = lambda *a, **k: 60.0
 
 
@@ -142,7 +145,7 @@ class FakePage:
         return []
 
     def evaluate(self, *a, **k):
-        return ""
+        return True
 
 
 cfg = Config(load_config(str(CFG_PATH)))
@@ -205,7 +208,7 @@ class BlockedPage:
 
 clicks = {"submit": 0}
 assert _REAL_SUBMIT_QUIZ(BlockedPage(clicks), log) is False
-assert clicks["submit"] == 1, f"平台拦截后不应重复提交，实际点击 {clicks['submit']} 次"
-print("[4] 平台拦截提交 OK → 只点 1 次，立即停止并转重扫/人工")
+assert clicks["submit"] == 0, f"已有未作答提示时不应点提交，实际点击 {clicks['submit']} 次"
+print("[4] 提示已存在时首次提交也被拦截  OK")
 
 print("\n全部通过。")

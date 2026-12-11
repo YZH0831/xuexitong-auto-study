@@ -100,8 +100,7 @@ DEFAULTS = {
             "temperature": 0,
             "cross_check_with_search": False,
         },
-        "on_unknown": "pause",
-        "pause_timeout_s": 900,
+        "on_unknown": "skip",
         "max_attempts": 1,
         "answers_file": "data/answers.json",
         "pool_file": "data/question_pool.json",
@@ -266,7 +265,8 @@ def parse_config(text, *, allow_empty=True):
     if cfg.course.scope not in ("chapters", "task_center", "both"):
         raise ConfigError("course.scope 必须是 chapters、task_center 或 both")
     if cfg.quiz.on_unknown not in ("pause", "skip", "submit_blank"):
-        raise ConfigError("quiz.on_unknown 必须是 pause、skip 或 submit_blank")
+        raise ConfigError("quiz.on_unknown 应为 skip，兼容旧配置值 pause 和 submit_blank")
+    cfg.quiz.on_unknown = "skip"
     return cfg
 
 

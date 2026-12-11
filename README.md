@@ -367,7 +367,7 @@ xuexitong-auto-study/          # clone 后的目录名（GitHub 仓库名）
 | `setup.bat` 报找不到 Python | 装 Python 3.10+，勾选 `Add python.exe to PATH` |
 | 双击后黑窗口一闪而过 | 命令行里运行 `start.bat` 看报错；或跑 `tools\doctor.py` |
 | 视频播完但平台不算完成 | 先看页面是否写了“禁止倍速”；未登记时程序会自动改用 1x 重播，保持窗口可见、网络不断 |
-| 测验提交失败提示"还有题目未作答" | v1.0.0 已默认不留空；若仍出现，把 `quiz.on_unknown` 改成 `submit_blank` 并贴日志反馈 |
+| 测验仍有题目未作答 | 程序尝试用已配置的大模型补答。题目未完成或平台弹窗提示未作答时，本轮跳过提交，报告保留未完成原因。 |
 | 中文显示乱码 | `.bat` 为 GBK(936) 编码，需系统区域支持简体中文 |
 | 大模型报 402 | 用 `--balance` 查余额；余额为 0 或负数都不可用 |
 | 大模型报 404 | 模型名过期（如 `deepseek-chat` 已下线），换成 `deepseek-flash` |

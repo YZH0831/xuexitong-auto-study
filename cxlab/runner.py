@@ -3,6 +3,7 @@
 import re
 import time
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 from . import course as course_mod
 from . import document as document_mod
@@ -47,12 +48,16 @@ def _is_browser_gone(exc):
     return any(k in msg for k in _BROWSER_GONE_MARKERS)
 
 
+class _ChapterNavigationError(RuntimeError):
+    """内容仍指向别的章节，当前操作应停止。"""
+
+
 class _FrameScope:
     """把播放器限制到单个任务卡 iframe，但鼠标/弹窗/页面属性仍走真实 page。"""
 
-    def __init__(self, page, frame):
+    def __init__(self, page, frame, frames=None):
         self._page = page
-        self.frames = [frame]
+        self.frames = frames if frames is not None else [frame]
         self.main_frame = frame
 
     def __getattr__(self, name):
@@ -84,6 +89,7 @@ class Runner:
         self.failed_chapters = []    # 失败重试队列（本章节对象）
         self._chapters_cache = []
         self._submit_blocked_ids = set()  # 提交被平台拦截的章节：本 run 不再自动重提
+        self._popup_wrong_ids = set()
         self._local_repair_attempted = set()  # 本 run 已唤起过本地助手的章节
         self._last_chapter_note = ""
         # 会话健康 / 掉线自愈
@@ -642,8 +648,7 @@ class Runner:
         page = self._tree_page()
         frame, el = course_mod.chapter_element(page, ch.id)
         if el is None:
-            log.warning(f"  未在章节树中找到知识点元素 (cur{ch.id})")
-            return page, None
+            raise _ChapterNavigationError(f"未在章节树中找到目标知识点 (cur{ch.id})")
         log.info("  [心跳] 已定位章节元素，点击中")
         # 新版界面(mooc2-ans)点章节不会跳页，内容在同一帧里刷新 → 不必等跳转
         new_ui = "mooc2-ans" in (page.url or "")
@@ -653,8 +658,9 @@ class Runner:
             else:
                 page, _ = self.session.click_capture(page, el, wait_s=8)
         except Exception as exc:  # noqa: BLE001
-            log.warning(f"  点击章节失败: {str(exc)[:80]}")
-            return page, None
+            if _is_browser_gone(exc):
+                raise
+            raise _ChapterNavigationError(f"目标章节点击失败（{type(exc).__name__}）") from exc
 
         # 轮询"未开放"提示（通常 1~2 秒就出现，锁定章节可立刻收工）
         log.info("  [心跳] 点击完成，检查章节开放状态")
@@ -662,22 +668,41 @@ class Runner:
         for i in range(8):
             page.wait_for_timeout(500 if i else 800)
             self.popup.tick(page)
-            if self._chapter_locked(page):
+            if not course_mod.chapter_content(page, ch.id)[1] and self._chapter_locked(page):
                 log.info("  该章节暂未开放（平台限制）→ 跳过")
                 self._last_locked = True
                 return page, None
+        cards, different = course_mod.chapter_content(page, ch.id)
+        if different:
+            # 点击后有时仍停在上一节。只有链接自身能证明目标章节时才直接重开。
+            try:
+                original_url = getattr(frame, "url", "") or getattr(page, "url", "")
+                href = urljoin(original_url, el.get_attribute("href") or "")
+                target = urlsplit(href)
+                if (target.scheme in ("http", "https")
+                        and target.netloc == urlsplit(original_url).netloc
+                        and course_mod.chapter_id_from_url(href) == str(ch.id)):
+                    log.info("  点击后内容仍指向上一章节，按目标章节链接重新打开一次")
+                    page.goto(href, wait_until="commit", timeout=12000)
+            except Exception as exc:  # noqa: BLE001
+                if _is_browser_gone(exc):
+                    raise
+                log.debug(f"  重开目标章节失败: {type(exc).__name__}")
+            cards, different = course_mod.chapter_content(page, ch.id)
         self.session.keep_alive()
         if not need_cards:
+            if different:
+                raise _ChapterNavigationError("浏览器仍停留在其它章节，已停止推进")
             return page, None
         log.info("  [心跳] 开放检查完成，等待内容帧")
-        page.wait_for_timeout(1000)
-        cards = None
         for _ in range(8):
-            cards = course_mod.find_content_frame(page)
-            if cards is not None:
+            if cards is not None and not different:
                 break
             page.wait_for_timeout(2000)
             self.popup.tick(page)
+            cards, different = course_mod.chapter_content(page, ch.id)
+        if different:
+            raise _ChapterNavigationError("点击后未切换到目标章节，未处理其它章节的内容")
         log.info(f"  [心跳] 内容帧{'已就绪' if cards is not None else '未找到'}")
         return page, cards
 
@@ -860,6 +885,8 @@ class Runner:
                 # 章节之间的最小间隔（带随机抖动）
                 self.humanizer.task_interval(int(cfg.safety.min_task_interval_s))
                 # 默认直接转人工；只有显式开启 local_repair 才尝试修复并重试一次。
+                if str(ch.id) in self._popup_wrong_ids or str(ch.id) in self._submit_blocked_ids:
+                    continue
                 if status in ("manual", "failed"):
                     if self._try_local_repair(ch, "章节处理返回需人工/失败", self._last_chapter_note):
                         status = self.process_chapter(ch)
@@ -904,6 +931,7 @@ class Runner:
             for c in self.failed_chapters:
                 if (c.hint in (0, course_mod.LOCKED_HINT)
                         or str(c.id) in self._submit_blocked_ids
+                        or str(c.id) in self._popup_wrong_ids
                         or c.id in seen_ids):
                     continue
                 seen_ids.add(c.id)
@@ -1036,16 +1064,15 @@ class Runner:
     }
     """
 
-    # 内容都做完后，用于推进到下一块/提交的可见入口。
-    # 顺序即优先级（评分随下标递减）：“提交”放最后，避免抢在翻块按钮前面误交卷。
-    ADVANCE_MARKS = ("下一节", "下一章", "继续学习", "下一步", "提交")
+    # 内容都做完后，用于推进到下一块的可见入口。
+    ADVANCE_MARKS = ("下一节", "下一章", "继续学习", "下一步")
     JS_ADVANCE_CANDIDATES = r"""
     (marks) => {
       // 收集所有可见的推进入口并按"像不像翻块按钮"评分，返回前 6 个。
       // 背景：超星页面多用 jQuery 事件委托绑定点击，按钮本身常常没有
       // onclick/role/cursor 特征；旧版"必须可点击 + 父元素带匹配子元素就跳过"
       // 的硬过滤会把父子全排除，表现为"看得到下一节，程序却找不到"。
-      const bad = ['上一节', '上一章', '返回', '关闭', '取消', '上一题', '上一页'];
+      const bad = ['上一节', '上一章', '返回', '关闭', '取消', '上一题', '上一页', '提交', '交卷'];
       const picked = [];
       const seen = new Set();
       const textOf = (el) => {
@@ -1069,7 +1096,7 @@ class Runner:
         if (seen.has(el)) continue;
         const txt = textOf(el);
         if (!txt || txt.length > 14) continue;
-        if (bad.some(b => txt.includes(b))) continue;
+        if (bad.some(b => txt.includes(b)) || el.matches('input[type=submit],button[type=submit]')) continue;
         const mk = marks.findIndex(m => txt.includes(m));
         if (mk < 0) continue;
         if (!visible(el) || el.disabled === true) continue;
@@ -1104,7 +1131,7 @@ class Runner:
         if (!hit) continue;
         if (!visible(el) || el.disabled === true) continue;
         const txt = textOf(el);
-        if (txt && bad.some(b => txt.includes(b))) continue;  // "上一节"类同样带 next 词根
+        if (bad.some(b => txt.includes(b)) || el.matches('button[type=submit]')) continue;
         seen.add(el);
         picked.push({el, s: 5});                      // 图标按钮排在文字精确命中之后
       }
@@ -1185,7 +1212,7 @@ class Runner:
         return ""
 
     def _advance_candidates(self, page, marks=None):
-        """收集各帧里所有可见的推进入口（下一节/继续/提交/图标箭头），按相似度排序。
+        """收集各帧里所有可见的推进入口（下一节/继续/图标箭头），按相似度排序。
 
         旧版只取文档序第一个命中，既容易漏（过滤过严）也容易抓错（推荐位里的
         "继续学习"大卡片）；现在综合评分、逐个候选点击并验证效果。
@@ -1251,7 +1278,11 @@ class Runner:
         直接跳过往下走，不唤起本地助手、也不停止后续章节。
         """
         log = self.log
-        page, _ = self._open_chapter(ch, need_cards=False)
+        try:
+            page, _ = self._open_chapter(ch, need_cards=False)
+        except _ChapterNavigationError as exc:
+            self.report.add(ch.title, "章节切换", "manual", str(exc))
+            return "manual"
         if getattr(self, "_last_locked", False):
             log.info("  该章节未开放（灰色小圆）→ 跳过，继续下一章节")
             ch.hint = course_mod.LOCKED_HINT
@@ -1292,6 +1323,8 @@ class Runner:
         except Exception:  # noqa: BLE001
             pages_before = set()
         for desc, el in cands:
+            if "提交" in desc or "交卷" in desc:
+                continue
             clicked = False
             try:
                 el.scroll_into_view_if_needed(timeout=2500)
@@ -1359,7 +1392,9 @@ class Runner:
             # 点击生效后内容帧要几秒才重新注册；找不到就直接放弃会误判"没新内容"
             cards = None
             for _ in range(5):
-                cards = course_mod.find_content_frame(page)
+                cards, different = course_mod.chapter_content(page, ch.id)
+                if different:
+                    return did
                 if cards is not None:
                     break
                 page.wait_for_timeout(1000)
@@ -1367,7 +1402,7 @@ class Runner:
             if cards is None:
                 log.info("  等待后仍未找到新内容帧 → 停止继续翻块")
                 return did
-            entry_host = self._try_open_quiz(page)
+            entry_host = None if str(ch.id) in self._submit_blocked_ids else self._try_open_quiz(page)
             if entry_host is not None:
                 log.info(f"  「下一节」第 {step} 块：有答题入口 → 处理")
                 s, n = self._handle_quiz(entry_host, ch)
@@ -1440,11 +1475,16 @@ class Runner:
         """在当前标签页里播视频（新版知识点页的视频在 knowledge/cards 帧内）。"""
         if not self._should_handle("video"):
             return "skipped", f"被 --only={self.args.only} 过滤"
-        live = self._handle_live(page, ch)
+        cards, different = course_mod.chapter_content(page, ch.id)
+        if different:
+            raise _ChapterNavigationError("播放器仍属于其它章节，停止播放")
+        live = self._handle_live(page, ch, scope=cards)
         if live is not None:
             return live
         self.task_count += 1
         self.humanizer.scroll(page)
+        if cards is not None and course_mod.chapter_id_from_url(cards.url) == str(ch.id):
+            page = _FrameScope(page, cards, self._frame_subtree(cards))
         return video_mod.play_video(
             self.session, self.cfg, self.log, page, self.popup, None,
             keepalive=self._ensure_session,
@@ -1712,12 +1752,28 @@ class Runner:
             return None
         statuses = [s for s, _ in results]
         status = "failed" if "failed" in statuses else ("done" if "done" in statuses else "manual")
-        detail = results[0][1]
+        popup_failure = next((n for _, n in results if video_mod.POPUP_WRONG_NOTE in n), "")
+        detail = popup_failure or results[0][1]
+        if popup_failure:
+            status = "manual"
         prefix = "按 jobid 处理" if jobs else "逐卡处理"
         note = f"{prefix} {len(results)}/{total} 个小任务点" + (f"；{detail}" if detail else "")
         return status, note, ctype
 
     def process_chapter(self, ch):
+        try:
+            return self._process_chapter(ch)
+        except _ChapterNavigationError as exc:
+            self._last_chapter_note = str(exc)
+            self.report.add(ch.title, "章节切换", "manual", self._last_chapter_note)
+            self.log.warning(f"  {ch.title}：{self._last_chapter_note}")
+            if ch.title not in self.failed_this_run:
+                self.failed_this_run.append(ch.title)
+            if all(c.id != ch.id for c in self.failed_chapters):
+                self.failed_chapters.append(ch)
+            return "manual"
+
+    def _process_chapter(self, ch):
         log = self.log
         self._last_chapter_note = ""
         # 每次打开都重新判断；占位状态不跨运行缓存。
@@ -1762,7 +1818,8 @@ class Runner:
             #   又明确跳过题目 → 一直刷视频、永远不做测验（用户反馈的现象）。
             #   这里在 job 处理完、小圆仍橙且有答题入口时，主动补做一次测验。
             #   提交被平台拦截过的章节不再重复提交（本 run 内）。
-            if self._should_handle("quiz") and str(ch.id) not in self._submit_blocked_ids:
+            if (video_mod.POPUP_WRONG_NOTE not in note and self._should_handle("quiz")
+                    and str(ch.id) not in self._submit_blocked_ids):
                 hint_jobs = self._verify_chapter(ch, rounds=1)
                 if isinstance(hint_jobs, int) and hint_jobs > 0:
                     page_q, _ = self._open_chapter(ch)
@@ -1782,6 +1839,7 @@ class Runner:
             kinds = "、".join(f"{t[2]}({t[3]})" for t in tabs)
             log.info(f"  发现 {len(tabs)} 个任务点标签：{kinds}")
             handled = 0
+            popup_failure = ""
             page_i = page
             for i in range(len(tabs)):
                 page_i, _ = self._open_chapter(ch)      # 每次重开，保证标签状态干净
@@ -1809,17 +1867,20 @@ class Runner:
                 else:
                     st_i, nt_i = self._browse_here(page_i, ch)
                 log.info(f"     → {st_i} | {str(nt_i)[:70]}")
+                if video_mod.POPUP_WRONG_NOTE in nt_i:
+                    popup_failure = nt_i
+                    break
                 if st_i in ("done", "failed"):
                     handled += 1
                 hint_i = self._verify_chapter(ch)
                 if isinstance(hint_i, int) and hint_i == 0:
                     break
-            status = "done" if handled else "manual"
-            note = f"处理 {handled}/{len(tabs)} 个任务点标签"
+            status = "done" if handled and not popup_failure else "manual"
+            note = popup_failure or f"处理 {handled}/{len(tabs)} 个任务点标签"
             ctype = "quiz"
             page = page_i
             # 测验做完（或本就已完成）但节点仍未完成 → 说明还有视频/文档任务点，补做
-            h_after = self._verify_chapter(ch)
+            h_after = None if popup_failure else self._verify_chapter(ch)
             if isinstance(h_after, int) and h_after > 0:
                 log.info(f"  测验标签处理后仍有 {h_after} 个任务点未完成 → 检查页内视频/文档")
                 page_v, cards_v = self._open_chapter(ch)
@@ -1894,6 +1955,8 @@ class Runner:
                         continue
                 log.info(f"     → {s_i} | {str(n_i)[:70]}")
                 last = (s_i, n_i)
+                if video_mod.POPUP_WRONG_NOTE in n_i:
+                    break
                 if s_i in ("done", "failed"):
                     handled += 1
                 # 逐页处理时只做一次快速复核（还有下一页要做，不必每页白等 3 分钟）；
@@ -1985,14 +2048,17 @@ class Runner:
             course_mod.dump_structure(page, dump, log)
             status, note = "manual", f"未找到任务点容器（结构已导出 {dump}）"
 
+        popup_wrong = video_mod.POPUP_WRONG_NOTE in note
+        if popup_wrong:
+            self._popup_wrong_ids.add(str(ch.id))
         if status == "skipped":
             # 找不到提交按钮 / 章节无需处理 → 不进入 3 分钟复核，直接进入下一节
             hint = None
             log.info("  跳过平台复核，直接进入下一节")
-        elif status == "manual" and self.task_count == start_tasks:
+        elif status == "manual" and (self.task_count == start_tasks or popup_wrong):
             # 本知识点没做成任何任务（题没打开/内容没识别）→ 平台不会“稍后登记”，
             # 只快速复核一次即可；干等 3 分钟就是用户看到的“卡住不动”。
-            log.info("  本知识点未执行任何任务 → 快速复核（不长时间等待平台登记）")
+            log.info("  当前任务需要人工处理 → 快速复核")
             hint = self._verify_chapter(ch, rounds=1)
         else:
             hint = self._verify_chapter(ch)
@@ -2073,7 +2139,10 @@ class Runner:
                 self.failed_chapters.append(ch)      # 进入重试队列，不会直接跳过
             label = "需人工" if status == "manual" else "未通过复核"
             log.info(f"  ✘ 本知识点{label}：{note[:80]}")
-            log.info("     → 已加入重试队列，本轮末尾会再试一次")
+            if str(ch.id) in self._popup_wrong_ids or str(ch.id) in self._submit_blocked_ids:
+                log.info("     → 本轮等待人工核对")
+            else:
+                log.info("     → 已加入重试队列，本轮末尾会再试一次")
         self._refresh_platform_progress(self._chapters_cache or [ch], quiet=False)
         return status
 
@@ -2466,8 +2535,11 @@ class Runner:
         self.humanizer.scroll(page)
         try:
             if ctype in ("video", "audio"):
+                play_page = page
+                if course_mod.chapter_id_from_url(getattr(cards, "url", "")) == str(ch.id):
+                    play_page = _FrameScope(page, cards, self._frame_subtree(cards))
                 return video_mod.play_video(
-                    self.session, cfg, log, page, self.popup, None,
+                    self.session, cfg, log, play_page, self.popup, None,
                     keepalive=self._ensure_session,
                 )
             if ctype == "document":
@@ -2521,10 +2593,12 @@ class Runner:
     def _is_unfinished_note(note):
         """测验提交被拦截/未作答类结果，触发“重扫剩余任务，不重复提交”。"""
         text = str(note or "")
-        return any(k in text for k in ("未作答", "尚未作答", "提交被拦截", "未完成"))
+        return any(k in text for k in ("未作答", "尚未作答", "提交被拦截", "提交状态未确认", "未完成"))
 
     def _run_quiz(self, page, ch):
         """测验统一入口：提交被拦截时先重扫当前页其它任务，但绝不重复提交。"""
+        if str(ch.id) in self._submit_blocked_ids:
+            return "failed", "本轮作答或提交状态未确认，已停止自动提交"
         status, note = quiz_mod.run_quiz(
             self.session, self.cfg, self.log, page, self.popup,
             self.bank, self.online, self.humanizer,
@@ -2547,7 +2621,7 @@ class Runner:
         """
         log = self.log
         log.info("  重扫当前页：检查视频/音频/文档是否仍未完成"
-                 + ("；题目标签本轮可处理" if allow_quiz else "；题目项保持人工，不重复提交"))
+                 + ("；题目标签本轮可处理" if allow_quiz else "；题目项本轮跳过提交"))
         done, tried = [], []
 
         # ① 标签式任务点：逐个打开；题目标签按 allow_quiz 决定跳过还是做

@@ -478,9 +478,9 @@ def parse_progress(lines: list[str]) -> dict:
 
 def version() -> str:
     try:
-        return (ROOT / "VERSION").read_text(encoding="utf-8").strip() or "1.3.3"
+        return (ROOT / "VERSION").read_text(encoding="utf-8").strip() or "1.3.4"
     except (OSError, UnicodeError):
-        return "1.3.3"
+        return "1.3.4"
 
 
 def status_payload() -> dict:

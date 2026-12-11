@@ -4,10 +4,10 @@ import difflib
 import re
 
 from . import reasoning
-import threading
 import time
 
 from .llm_answer import LLMAnswer
+from .popups import DIALOG_SELECTORS, unanswered_prompt
 from .tiku import Tiku
 
 # 题目容器选择器（按优先级）：注意不要放 .Zy_TItle（那是题目标题 div，
@@ -21,6 +21,9 @@ QUESTION_SELECTORS = [
     ".judgeTi",
     ".singleQuesDot",
     ".TiM",
+    "fieldset",
+    "[data-question-id]",
+    ".quiz-question",
     '[class*="question"]',
 ]
 
@@ -72,6 +75,7 @@ class Question:
         self.type = qtype          # single / multi / judge / text
         self.options = options     # [{"text":..., "el":...}]
         self.element = element
+        self.recovered = False
 
     def __repr__(self):
         return f"Question({self.type}, {self.stem[:24]}..., {len(self.options)} 选项)"
@@ -114,7 +118,7 @@ def _visible_text(el):
 JS_PARSE_Q = r"""
 (el) => {
   const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
-  const titleEl = el.querySelector('.Zy_TItle, .newZy_TItle, [class*="TItle"]');
+  const titleEl = el.querySelector('.Zy_TItle, .newZy_TItle, [class*="TItle"], legend, .question-title, [data-question-title]');
   const stem = norm(titleEl ? titleEl.innerText : el.innerText);
   const lis = Array.from(el.querySelectorAll("li[qtype], ul.Zy_ulTop li, ul li"));
   const opts = [];
@@ -132,6 +136,15 @@ JS_PARSE_Q = r"""
   return { stem: stem, opts: opts };
 }
 """
+
+
+def _native_option_label(control):
+    try:
+        label = control.evaluate(r"""e => [...(e.labels || [])].map(l=>l.innerText || '')
+            .join(' ').trim() || e.getAttribute('aria-label') || ''""")
+        return label.strip()[:200] if isinstance(label, str) else ""
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _parse_question(el, log=None):
@@ -183,6 +196,18 @@ def _parse_question(el, log=None):
         texts = el.query_selector_all("textarea, input[type=text]")
     except Exception:  # noqa: BLE001
         radios = checks = texts = []
+    recovered = False
+    controls = checks or radios
+    if controls and len(options) < len(controls):
+        native_options = []
+        for i, control in enumerate(controls):
+            label = _native_option_label(control)
+            if not label:
+                break
+            native_options.append({"text": label, "letter": chr(65 + i), "el": control})
+        if len(native_options) == len(controls) and len(native_options) >= 2:
+            options = native_options
+            recovered = True
 
     if "判断" in text and len(options) <= 2 and _judge_shape(options):
         # ★ 题干含「判断」但选项不是对/错（如"判断浓度更高：5%/10%"）
@@ -222,7 +247,9 @@ def _parse_question(el, log=None):
         return None
     if len(stem_clean) < 2 and not options:
         return None
-    return Question(stem_clean, qtype, options, el)
+    question = Question(stem_clean, qtype, options, el)
+    question.recovered = recovered
+    return question
 
 
 def _parse_question_legacy(el, log=None):
@@ -456,8 +483,7 @@ def _option_is_checked(option):
     if el is None:
         return None
     try:
-        if el.is_checked():
-            return True
+        return bool(el.is_checked())
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -468,7 +494,8 @@ def _option_is_checked(option):
         pass
     try:
         cls = (el.get_attribute("class") or "").lower()
-        if any(k in cls for k in ("checked", "active", "selected")):
+        tokens = set(cls.split())
+        if tokens & {"checked", "active", "selected", "is-checked"}:
             return True
         if "checkbox" in cls or "radio" in cls:
             return False
@@ -573,6 +600,46 @@ def answer_fits_options(answer, options, qtype):
     return bool(targets) and (qtype != "multi" or len(options) < 3 or len(targets) >= 2)
 
 
+def _text_inputs(q):
+    try:
+        return [el for el in q.element.query_selector_all(
+            "textarea:not([disabled]):not([readonly]), input[type=text]:not([disabled]):not([readonly])"
+        ) if el.is_visible()]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _text_answers(answer, fields):
+    raw = str(answer or "").strip()
+    parts = [s.strip() for s in raw.split("|")] if len(fields) > 1 else [raw]
+    return parts if len(parts) == len(fields) and all(parts) else []
+
+
+def _answer_confirmed(q, answer):
+    if q.type == "text":
+        fields = _text_inputs(q)
+        parts = _text_answers(answer, fields)
+        if not parts:
+            return False
+        try:
+            return all(field.input_value().strip() == part for field, part in zip(fields, parts))
+        except Exception:  # noqa: BLE001
+            return False
+    targets = find_answer_options(q.options, answer, q.type)
+    want = {o["letter"] for o in targets}
+    if not want:
+        return False
+    checked = {o["letter"] for o in q.options if _option_is_checked(o) is True}
+    recorded = _read_recorded_answer(q.element)
+    if recorded is not None:
+        if not str(recorded).strip():
+            return False
+        recognized = {o["letter"] for o in find_answer_options(q.options, recorded, q.type)}
+        if recognized:
+            return recognized == want and (not checked or checked == want)
+    return checked == want
+
+
 def fill_answer(q, answer, log):
     if not answer:
         return False
@@ -583,7 +650,7 @@ def fill_answer(q, answer, log):
         la = (str(answer) or "").strip().upper()
         if la:
             hit = next((o for o in q.options if (o.get("letter") or "").upper() == la), None)
-            if hit is not None and _click_option(hit, log):
+            if hit is not None and (_option_is_checked(hit) is True or _click_option(hit, log)):
                 log.info(f"  判断题作答：{la} → 选中「{hit['text'][:12]}」")
                 return True
             # ② 题库惯例 A=对 / B=错：先按选项正文语义对齐，
@@ -594,7 +661,7 @@ def fill_answer(q, answer, log):
                             if judge_index(o.get("text") or "") == ji), None)
                 if tgt is None:
                     tgt = q.options[0] if la == "A" else q.options[1]
-                if _click_option(tgt, log):
+                if _option_is_checked(tgt) is True or _click_option(tgt, log):
                     log.info(f"  判断题作答：{la} → 选中「{tgt['text'][:12]}」")
                     return True
         # ③ 归一化"对/错"再匹配
@@ -603,19 +670,21 @@ def fill_answer(q, answer, log):
             target = next((o for o in q.options if judge_index(o["text"]) == idx), None)
             if target is None and 0 <= idx < len(q.options):
                 target = q.options[idx]          # 选项文本是 A/B 等字母时按顺序对应
-            if target is not None and _click_option(target, log):
+            if target is not None and (_option_is_checked(target) is True or _click_option(target, log)):
                 log.info(f"  判断题作答：{str(answer)[:8]} → 选中「{target['text'][:12]}」")
                 return True
         # 归一化失败则退回通用文本匹配
     if q.type == "text":
+        fields = _text_inputs(q)
+        parts = _text_answers(answer, fields)
+        if not parts:
+            return False
         try:
-            box = q.element.query_selector("textarea, input[type=text]")
-            if box is not None:
-                box.fill(str(answer))
-                return True
+            for field, part in zip(fields, parts):
+                field.fill(part)
+            return True
         except Exception:  # noqa: BLE001
             return False
-        return False
 
     targets = find_answer_options(q.options, answer, q.type)
     if not targets:
@@ -626,14 +695,17 @@ def fill_answer(q, answer, log):
         if len(targets) <= 1 and len(q.options) >= 3:
             # 真机踩坑（12-10 13:57）：多选题只落到 1 项照样提交，还记成「已作答」。
             # 漏选 = 部分分甚至 0 分，比留空更糟（留空至少不会被当成答对）。
-            # 这里一个选项都不点，按未作答处理（进 unknown，按 on_unknown 走人工/跳过）。
+            # 这里一个选项都不点，留给后续的模型补答。
             log.warning(f"  ✘ 多选题只匹配到 {len(targets)} 项（答案：{str(answer)[:40]}）"
                         f"→ 不作答，避免漏选提交；本题转 unknown")
             return False
         if len(targets) <= 1 and len(q.options) > 1:
             log.warning(f"  ⚠ 多选题只选中 1 项（答案：{str(answer)[:40]}）；"
                         f"若本题确为多选，请人工核对")
-    results = [_click_option(t, log) for t in targets]
+        for option in q.options:
+            if option not in targets and _option_is_checked(option) is True and not _click_option(option, log):
+                return False
+    results = [_option_is_checked(t) is True or _click_option(t, log) for t in targets]
     ok = bool(results) and all(results)
     if not ok:
         log.warning(f"  ⚠ 选项未全部点击成功（成功 {sum(bool(x) for x in results)}/{len(results)}），"
@@ -710,16 +782,11 @@ CONFIRM_SELECTORS = [
 
 def _search_roots(page):
     """确认弹窗可能出现在当前 frame、父 page，或 page 下的其它 frame 里。"""
-    roots = [page]
-    try:
-        parent = getattr(page, "page", None)
-        if parent is not None and parent is not page:
-            roots.append(parent)
-            for fr in _containers(parent):
-                if fr is not page:
-                    roots.append(fr)
-    except Exception:  # noqa: BLE001
-        pass
+    parent = getattr(page, "page", None) or page
+    roots = []
+    for root in (page, parent, *_containers(parent)):
+        if not any(root is existing for existing in roots):
+            roots.append(root)
     return roots
 
 
@@ -741,8 +808,10 @@ def _submit_button(page):
     return None
 
 
-def _confirm_dialog(page, log):
+def _confirm_dialog(page, log, ready=None):
     """点掉"确定提交吗？"类二次确认框（答完题后提交的必经步骤）。"""
+    if _unanswered_hint(page):
+        return False
     for root in _search_roots(page):
         for sel in CONFIRM_SELECTORS:
             try:
@@ -754,6 +823,8 @@ def _confirm_dialog(page, log):
             try:
                 if not el.is_visible():
                     continue
+                if _unanswered_hint(page) or (ready is not None and not ready()):
+                    return False
                 el.click(timeout=3000)
                 log.info(f"  已点击提交确认按钮（{sel}）")
                 return True
@@ -764,19 +835,44 @@ def _confirm_dialog(page, log):
 
 def _unanswered_hint(page):
     """读取页面上"还有X道题未作答"之类的拦提交提示。"""
-    for frame in _containers(page):
+    selectors = ", ".join((*DIALOG_SELECTORS, "[role=alertdialog]", "dialog[open]",
+                           ":is(div,section):has(> .popbtn)", ":is(div,section):has(> #popok)"))
+    for frame in _search_roots(page):
         try:
-            text = frame.evaluate("() => document.body ? document.body.innerText : ''") or ""
+            texts = frame.evaluate(r"""(sel) => {
+              const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+              return [...document.querySelectorAll(sel)].filter(visible).map(e=>e.innerText || '')
+                .filter(Boolean).concat(document.body?.innerText || '');
+            }""", selectors)
         except Exception:  # noqa: BLE001
             continue
-        m = re.search(r"还有\s*\d+\s*(?:道|个)?(?:题|小题)?\s*未(?:作答|完成|答)|未作答|尚未作答|请先完成", text)
-        if m:
-            return m.group(0)[:40]
+        for text in texts[:-1] if isinstance(texts, list) else [texts]:
+            hint = unanswered_prompt(text)
+            if hint:
+                return hint[:80]
+        body = texts[-1] if isinstance(texts, list) and texts else ""
+        for line in body.splitlines():
+            if re.search(r"还有|仍有|尚有|存在|剩余|请|提示|确认|交卷", line):
+                hint = unanswered_prompt(line)
+                if hint:
+                    return hint[:80]
     return ""
 
 
-def submit_quiz(page, log, humanizer=None):
+def submit_quiz(page, log, humanizer=None, *, ready=None):
     """提交测验：点提交 → 处理二次确认 → 必须有请求或页面变化才判成功。"""
+    def blocked():
+        hint = _unanswered_hint(page)
+        if hint:
+            log.warning(f"  检测到未完成提示：{hint}，取消提交")
+            return True
+        if ready is not None and not ready():
+            log.warning("  提交前核对仍有未作答或无法确认的题目")
+            return True
+        return False
+
+    if blocked():
+        return False
     btn = _submit_button(page)
     if btn is None:
         _p = getattr(page, "page", page)
@@ -793,9 +889,13 @@ def submit_quiz(page, log, humanizer=None):
     if btn is None:
         log.warning("  重试 3 次仍未找到提交按钮 → 跳过本节，直接进入下一节")
         return None
+    if blocked():
+        return False
 
     evidence = []
+    native_unanswered = []
     before_url = getattr(page, "url", "")
+    event_page = getattr(page, "page", None) or page
 
     def _on_response(r):
         url = (r.url or "").lower()
@@ -804,11 +904,25 @@ def submit_quiz(page, log, humanizer=None):
         ):
             evidence.append(r.status)
 
-    listener_ok = True
+    def _on_dialog(dialog):
+        hint = unanswered_prompt(dialog.message)
+        if hint:
+            native_unanswered.append(hint)
+        try:
+            if native_unanswered:
+                dialog.dismiss()
+            else:
+                dialog.accept()
+        except Exception:  # noqa: BLE001  可能已由 BrowserSession 处理。
+            pass
+
+    listeners = []
     try:
-        page.on("response", _on_response)
+        for event, callback in (("response", _on_response), ("dialog", _on_dialog)):
+            event_page.on(event, callback)
+            listeners.append((event, callback))
     except Exception:  # noqa: BLE001  FakePage 无事件接口时降级
-        listener_ok = False
+        pass
 
     try:
         try:
@@ -820,9 +934,19 @@ def submit_quiz(page, log, humanizer=None):
             log.warning(f"  点击提交按钮失败: {str(exc)[:60]}")
             return False
         _wait(page, 2000)
-        for attempt in range(1, 4):
-            if _confirm_dialog(page, log):
+        confirmed = False
+        for _ in range(4):
+            hint = next(iter(native_unanswered), "") or _unanswered_hint(page)
+            if hint:
+                log.warning(f"  平台提示未完成：{hint}，取消确认并停止提交")
+                return False
+            if not confirmed and _confirm_dialog(page, log, ready):
+                confirmed = True
                 _wait(page, 3000)
+                hint = next(iter(native_unanswered), "") or _unanswered_hint(page)
+                if hint:
+                    log.warning(f"  平台提示未完成：{hint}，停止提交")
+                    return False
             if evidence and evidence[-1] >= 400:
                 log.warning(f"  提交请求返回 HTTP {evidence[-1]}，本次提交未确认")
                 return False
@@ -835,24 +959,14 @@ def submit_quiz(page, log, humanizer=None):
                 else:
                     log.warning("  提交按钮虽消失，但无请求或页面变化证据 → 不判成功")
                 return ok
-            hint = _unanswered_hint(page)
-            if hint:
-                log.warning(f"  平台拦截提交：{hint} → 不再重复提交；转去重扫页面剩余任务/人工处理")
-                return False
-            log.info(f"  第 {attempt} 次提交后仍检测到提交按钮 → 重试")
-            again = _submit_button(page)
-            if again is not None:
-                try:
-                    again.click(timeout=3000)
-                except Exception:  # noqa: BLE001
-                    pass
+            # 点击已经发出。网络慢时只等待页面更新，避免把同一份答卷再交一遍。
             _wait(page, 2500)
-        log.warning("  提交后仍存在提交按钮 → 可能未提交成功，将在复核阶段确认")
+        log.warning("  提交状态未确认，停止自动重提，请核对平台结果")
         return False
     finally:
-        if listener_ok:
+        for event, callback in listeners:
             try:
-                page.remove_listener("response", _on_response)
+                event_page.remove_listener(event, callback)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -970,31 +1084,37 @@ def read_result(page, questions, bank, log):
     return score
 
 
-def wait_manual_answer(log, timeout_s, questions):
-    """终端等人工在浏览器里作答；回车可提前继续。"""
-    log.warning("-" * 56)
-    if questions:
-        log.warning(f"题库未命中 {len(questions)} 道题，请在浏览器窗口中手工作答：")
-        for i, q in enumerate(questions, 1):
-            print(f"  {i}. [{q.type}] {q.stem[:70]}")
-    else:
-        log.warning("本章测验未能自动解析题目，请在浏览器窗口中手动完成；")
-    log.warning(f"程序最长等待 {timeout_s} 秒；答完在控制台回车即可立即提交")
-    log.warning("-" * 56)
-    event = threading.Event()
-
-    def _reader():
-        try:
-            input(">>> 答完请回车继续：")
-            event.set()
-        except Exception:  # noqa: BLE001
-            pass
-
-    threading.Thread(target=_reader, daemon=True).start()
-    completed = event.wait(timeout_s)
-    if not completed:
-        log.warning("人工作答等待超时，未确认完成")
-    return completed
+def _quiz_controls_ready(page, parsed_count):
+    """核对原生表单和总题量，拦住解析器漏掉的题。"""
+    try:
+        return page.evaluate(r"""(parsed) => {
+          const visible = e => e && e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+          const hosts = 'fieldset, .TiMu, .newTiMu, .singleQuesId, .duoTi, .judgeTi, .quiz-question, [data-question-id]';
+          const groups = new Map();
+          for (const e of document.querySelectorAll('input[type=radio],input[type=checkbox]')) {
+            if (e.disabled || !visible(e) && ![...(e.labels || [])].some(visible)
+                && !visible(e.closest('li, [role=option]'))) continue;
+            const question = e.closest(hosts), host = question || e.form || document.body;
+            if (!groups.has(host)) groups.set(host, new Map());
+            const entries = groups.get(host), key = question && e.type === 'checkbox' ? e.type : e.name || e.type;
+            entries.set(key, (entries.get(key) || false) || e.checked);
+          }
+          let choiceQuestions = 0;
+          for (const entries of groups.values()) {
+            if ([...entries.values()].some(checked => !checked)) return false;
+            choiceQuestions += entries.size;
+          }
+          if (choiceQuestions > parsed) return false;
+          for (const e of document.querySelectorAll('textarea, input[type=text]')) {
+            if (!e.disabled && !e.readOnly && e.closest(hosts) && visible(e) && !e.value.trim()) return false;
+          }
+          const words = document.body?.innerText || '';
+          const counts = [...words.matchAll(/(?:题量\s*[:：]|共)\s*(\d+)\s*(?:道)?题/g)]
+            .map(m => Number(m[1]));
+          return !counts.some(count => count > parsed);
+        }""", parsed_count) is True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def decode_font_texts(page, questions, cfg, log):
@@ -1042,7 +1162,7 @@ def _tiku_text_to_letters(text, options, qtype="single"):
 def run_quiz(session, cfg, log, page, popup, bank, online=None, humanizer=None):
     """page 可以是 Page，也可以是已经打开答题页的 Frame。
 
-    答题顺序：本地题库 → 联网搜题（可配置）→ 人工作答（on_unknown=pause）。
+    未能可靠写入的题先用配置的大模型补答，整份试卷都核对通过才提交。
     """
     _wait(page, 2500)
     try:
@@ -1050,35 +1170,28 @@ def run_quiz(session, cfg, log, page, popup, bank, online=None, humanizer=None):
     except Exception:  # noqa: BLE001
         pass
     questions = extract_questions(page, log)
+    if not questions:
+        for frame in _containers(page):
+            if frame is page:
+                continue
+            questions = extract_questions(frame, log)
+            if questions:
+                page = frame
+                break
     if questions:
         # 先尝试用加密字体映射还原题面（还原后题库/联网搜索才有意义）
         decode_font_texts(page, questions, cfg, log)
         try:
             from .online_answer import looks_obfuscated
             if looks_obfuscated(" ".join(q.stem for q in questions[:3])):
-                log.warning("题面仍疑似加密字体混淆（未能还原，建议人工作答）")
+                log.warning("题面仍疑似加密字体混淆，将校验答案能否对齐当前题目")
         except Exception:  # noqa: BLE001
             pass
     if not questions:
-        if cfg.quiz.on_unknown != "pause":
-            return "manual", "未解析到题目，请人工完成本章测验"
-        # 平台对题面做字体混淆（实测：环境保护法 → 环糵保护孾），无法可靠自动作答
-        log.warning("未自动解析到题目（本章测验可能采用字体混淆或自定义组件）")
-        log.warning("→ 请在浏览器窗口里手动完成本章测验，完成后在控制台回车，程序会自动提交")
-        if not wait_manual_answer(log, int(cfg.quiz.pause_timeout_s), []):
-            return "manual", "未解析到题目且人工作答超时，本轮未提交"
-        _sub = submit_quiz(page, log, humanizer)
-        if _sub is None:
-            return "skipped", "未找到提交按钮 → 跳过本节，直接进入下一节"
-        if not _sub:
-            return "manual", "点击提交失败，请人工提交"
-        score = read_result(page, [], bank, log)
-        note = "已提交（人工作答）"
-        if score is not None:
-            note += f"，得分 {score}"
-        return "done", note
+        return "failed", "未识别到可定位的题目控件，作答未完成，未提交"
 
     unknown = []
+    recorded_answers = []
     conflicts = []
     local_hits = 0
     online_hits = 0
@@ -1086,6 +1199,8 @@ def run_quiz(session, cfg, log, page, popup, bank, online=None, humanizer=None):
     tiku_hits = 0
     llm_hits = 0
     llm_solver = LLMAnswer(cfg, log)
+    llm_cfg = cfg.quiz.get("llm", {}) or {}
+    min_conf = float(llm_cfg.get("min_confidence", 0.55) or 0)
     if llm_solver.enabled:
         ok, why = llm_solver.available()
         log.info(f"  大模型答题：{'已启用（' + llm_solver.model + '）' if ok else '跳过 — ' + why}")
@@ -1095,7 +1210,7 @@ def run_quiz(session, cfg, log, page, popup, bank, online=None, humanizer=None):
         log.info(f"  第三方题库：{'已启用（' + tiku.describe() + '）' if ok else '跳过 — ' + why}")
     for q in questions:
         # 1) 本地题库优先（未验证的联网答案会标注出来）
-        hit = bank.lookup(q.stem)
+        hit = None if q.recovered else bank.lookup(q.stem)
         answer = hit["answer"] if isinstance(hit, dict) else hit
         if answer is not None and not answer_fits_options(answer, q.options, q.type):
             log.warning("  本地候选答案与本页选项不符，继续查其他来源")
@@ -1126,7 +1241,7 @@ def run_quiz(session, cfg, log, page, popup, bank, online=None, humanizer=None):
             except Exception as exc:  # noqa: BLE001
                 log.debug(f"  未验证答案复核失败（继续用本地候选）: {str(exc)[:60]}")
         # 1.5) 第三方题库：结构化答案，比网页搜索准且快（命中即止）
-        if answer is None and tiku.enabled:
+        if answer is None and tiku.enabled and not q.recovered:
             ta, tkind, tprov, tnote = tiku.query(q.stem, q.options, q.type)
             if ta:
                 mapped = ta if tkind == "letter" else _tiku_text_to_letters(ta, q.options, q.type)
@@ -1137,10 +1252,11 @@ def run_quiz(session, cfg, log, page, popup, bank, online=None, humanizer=None):
                 else:
                     log.warning(f"  题库({tprov}) 返回「{ta[:16]}」但无法对齐本页选项 → 丢弃")
 
+        stem_for_model = q.stem
+        if q.type == "text" and (blanks := len(_text_inputs(q))) > 1:
+            stem_for_model += f"\n本题有 {blanks} 个空，请按页面顺序用 | 分隔全部答案。"
         if answer is None and llm_solver.enabled:
-            la, conf, reason = llm_solver.solve(q.stem, q.options, q.type)
-            llm_cfg = cfg.quiz.get("llm", {}) or {}
-            min_conf = float(llm_cfg.get("min_confidence", 0.55) or 0)
+            la, conf, reason = llm_solver.solve(stem_for_model, q.options, q.type)
             if la and conf < min_conf:
                 log.warning(f"  大模型置信度 {conf:.2f} < 门槛 {min_conf:.2f} → 放弃该题（宁缺勿错）")
                 la = None
@@ -1219,7 +1335,7 @@ def run_quiz(session, cfg, log, page, popup, bank, online=None, humanizer=None):
 
         # ★ 判断题兜底：穷尽搜索（含多路变体）后仍无答案 → 按题库惯例给出最可能判断，
         #   明确标注置信度，禁止留空提交（留空与答错同样 0 分，但放弃 = 必错）
-        if answer is None and q.type == "judge":
+        if answer is None and q.type == "judge" and not q.recovered:
             v, conf, why = reasoning.judge_best_guess(q.stem)
             for i, o in enumerate(q.options):
                 t = (o.get("text") or "")
@@ -1233,7 +1349,7 @@ def run_quiz(session, cfg, log, page, popup, bank, online=None, humanizer=None):
                              f"（置信 {conf:.2f}｜{why}）")
                     break
 
-        if answer is None:
+        if answer is None and not q.recovered:
             # ★ 最后兜底：留空=必错，而且平台会用"还有X道题未作答"拦住提交（6.4 就是这么失败的）
             g, gconf, gwhy = reasoning.best_guess(q.stem, q.options, q.type)
             if g:
@@ -1243,7 +1359,18 @@ def run_quiz(session, cfg, log, page, popup, bank, online=None, humanizer=None):
                 unknown.append(q)
                 log.warning(f"  ✘ 无法作答（题型 {q.type}，无选项可猜）：{q.stem[:26]}…")
                 continue
-        if fill_answer(q, answer, log):
+        filled = bool(answer and fill_answer(q, answer, log) and _answer_confirmed(q, answer))
+        if not filled and llm_solver.available()[0]:
+            log.info("  当前答案未能写入或核对，通过大模型补答一次")
+            repaired, confidence, _ = llm_solver.solve(
+                f"请独立复核本题，严格按题型填写全部答案。\n{stem_for_model}", q.options, q.type
+            )
+            if (confidence >= min_conf and answer_fits_options(repaired, q.options, q.type)
+                    and fill_answer(q, repaired, log) and _answer_confirmed(q, repaired)):
+                answer, source, rec_source = repaired, "大模型补答", "llm"
+                filled = True
+        if filled:
+            recorded_answers.append((q, answer))
             if source.startswith("本地题库"):
                 local_hits += 1
             elif rec_source == "tiku":
@@ -1264,42 +1391,33 @@ def run_quiz(session, cfg, log, page, popup, bank, online=None, humanizer=None):
             unknown.append(q)
     log.info(f"  作答统计：本地题库 {local_hits} 题 / 第三方题库 {tiku_hits} 题 / "
              f"大模型 {llm_hits} 题 / 联网搜索 {online_hits} 题"
-             f" / 兜底推理 {guess_hits} 题 / 待人工 {len(unknown)} 题")
+             f" / 兜底推理 {guess_hits} 题 / 未确认 {len(unknown)} 题")
     if conflicts:
         log.warning(f"  双源冲突 {len(conflicts)} 题（已按策略采信，详见上方日志）：")
         for c in conflicts[:4]:
             log.warning(f"     - {c}")
 
     if unknown:
-        mode = cfg.quiz.on_unknown
-        manual_done = False
-        if mode == "pause":
-            manual_done = wait_manual_answer(log, int(cfg.quiz.pause_timeout_s), unknown)
-            if not manual_done:
-                return "manual", f"{len(unknown)} 题等待人工超时，本轮未提交"
-        elif mode == "skip":
-            return "manual", f"{len(unknown)} 题未作答，按配置跳过提交"
-        elif mode == "submit_blank":
-            # 无人值守：unknown 的题已无可点选项，留空也提交（任务点变绿优先）
-            pass
-        else:
-            # config 校验过枚举，正常不可达；防未来新增枚值时静默落空
-            log.warning(f"  未知 on_unknown 模式 {mode!r}，按 submit_blank 处理")
+        return "failed", f"{len(unknown)} 题未完成或未确认写入，本轮未提交"
 
-    submitted = submit_quiz(page, log, humanizer)
+    def ready():
+        return (_quiz_controls_ready(page, len(questions))
+                and all(_answer_confirmed(q, a) for q, a in recorded_answers))
+
+    if not ready():
+        return "failed", "提交前检查发现题量不符或仍有未完成题目，本轮未提交"
+    submitted = submit_quiz(page, log, humanizer, ready=ready)
     if submitted is None:
         # 页面上根本没有提交按钮（不是点了失败）→ 跳过本节，不进入复核等待
         return "skipped", "未找到提交按钮 → 跳过本节，直接进入下一节"
     if not submitted:
         if _unanswered_hint(page):
-            return "manual", "提交被拦截：仍有题目未作答 → 不重复提交，等待重扫/人工"
-        return "failed", "点击提交失败，需人工提交"
+            return "failed", "提交被拦截：平台提示仍有题目未作答"
+        return "failed", "提交状态未确认，本轮停止自动提交"
     score = read_result(page, questions, bank, log)
     note = "已提交"
     if score is not None:
         note += f"，得分 {score}"
     if conflicts:
         note += f"；双源冲突 {len(conflicts)} 题（已按策略采信）：" + "；".join(conflicts[:2])
-    if unknown and manual_done:
-        note += f"，其中 {len(unknown)} 题由人工完成"
     return "done", note

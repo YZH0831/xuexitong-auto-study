@@ -984,16 +984,17 @@ def enter_course(session, course, cfg, log):
 
 def find_chapters_frame(page, use_cache=True):
     """返回含有章节树的 frame；带缓存（先验旧引用，失效再全量扫描）。"""
+    frames = all_frames(page)
     if use_cache:
         cached = _FRAME_CACHE.get("frame")
-        if cached is not None:
+        if cached is not None and cached in frames:
             try:
                 if cached.query_selector('div.chapter_item[id^="cur"], a[href*="chapterId"], .posCatalog_select') is not None:
                     return cached
             except Exception:  # noqa: BLE001
                 pass
             _FRAME_CACHE["frame"] = None
-    for frame in all_frames(page):
+    for frame in frames:
         try:
             el = frame.query_selector(
                 'div.chapter_item[id^="cur"], a[href*="chapterId"], a[href*="knowledgeId"], .posCatalog_select'
@@ -1017,6 +1018,39 @@ def find_content_frame(page):
     return None
 
 
+def chapter_id_from_url(url):
+    try:
+        params = urllib.parse.parse_qsl(urllib.parse.urlsplit(url or "").query)
+    except ValueError:
+        return ""
+    for key, value in params:
+        if key.lower() in ("chapterid", "knowledgeid") and value.isdigit() and value != "0":
+            return value
+    return ""
+
+
+def chapter_content(page, chapter_id):
+    """返回目标内容帧及是否仍观察到别的章节。"""
+    expected = str(chapter_id)
+    legacy = None
+    different = False
+    for frame in all_frames(page):
+        url = getattr(frame, "url", "") or ""
+        if "knowledge/cards" not in url:
+            continue
+        current = chapter_id_from_url(url)
+        if current == expected:
+            return frame, False
+        if current:
+            different = True
+        elif legacy is None:
+            legacy = frame
+    current = chapter_id_from_url(getattr(page, "url", ""))
+    if different or (current and current != expected):
+        return None, True
+    return legacy, False
+
+
 def chapter_element(page, cid):
     """定位指定章节的可点击元素（旧版 id / 新版侧边栏都支持）。
 
@@ -1028,18 +1062,17 @@ def chapter_element(page, cid):
       现在：JS 标记只在「确实含章节树元素」的 frame 上运行；query_selector
       遍历所有 frame 保留不变（它受 default_timeout 约束，不会无限挂）。
     """
-    frames = []
+    frames = all_frames(page)
     cached = _FRAME_CACHE.get("frame")
-    if cached is not None:
-        frames.append(cached)
-    frames.extend([f for f in all_frames(page) if f is not cached])
+    if cached is not None and cached in frames:
+        frames = [cached] + [f for f in frames if f is not cached]
     for frame in frames:
         try:
             el = frame.query_selector(f"div.chapter_item#cur{cid}")
             if el is not None:
                 return frame, el
             el = frame.query_selector(f'a[href*="chapterId={cid}"], a[href*="knowledgeId={cid}"]')
-            if el is not None:
+            if el is not None and chapter_id_from_url(el.get_attribute("href")) == str(cid):
                 return frame, el
             # 新版 posCatalog 侧边栏不一定有稳定 id；先由 JS 标记目标节点再取回。
             # ★ 只在含章节树元素的 frame 上跑 JS，避免视频/测验 iframe 卡死 evaluate。

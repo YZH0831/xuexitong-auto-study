@@ -396,8 +396,8 @@ def _nearest_container(el, n_inputs, max_depth=6):
 
 # ---------------- 作答 ----------------
 # 字母型答案：A / AB / A、B / A,B / A和B / A与B（整体必须是字母列表）
-_LETTERS_ONLY_RE = re.compile(r"^[A-Za-z][A-Za-z、,，;；/和与\s]*$")
-_ANSWER_PART_SPLIT_RE = re.compile(r"[、,，;；/]+|\s+[和与]\s*|\s{2,}|\s+")
+_LETTERS_ONLY_RE = re.compile(r"^[A-Za-z][A-Za-z、,，;；/|和与\s]*$")
+_ANSWER_DELIMITERS = re.compile(r"[、,，;；/|#＃]+|\s+[和与]\s*")
 
 
 def _parse_letters(answer):
@@ -421,10 +421,13 @@ def split_answer_parts(answer):
     护栏：纯英文长句不拆（避免把 "cut off power supply" 拆成单词去和选项做包含匹配）。
     """
     raw = str(answer or "")
-    if len(raw) > 16 and re.search(r"[A-Za-z]{4,}", raw) and not re.search(r"[、,，;；]", raw):
+    if _ANSWER_DELIMITERS.search(raw):
+        parts = _ANSWER_DELIMITERS.split(raw)
+    elif len(raw) > 16 and re.search(r"[A-Za-z]{4,}", raw):
         return [raw.strip()] if raw.strip() else []
-    parts = [p.strip() for p in _ANSWER_PART_SPLIT_RE.split(raw)]
-    return [p for p in parts if p]
+    else:
+        parts = raw.split()
+    return [part.strip() for part in parts if part.strip()]
 
 
 JS_READ_RECORDED = r"""
@@ -500,8 +503,8 @@ def _click_option(option, log):
 JUDGE_FALSE_PHRASES = ("不正确", "不对", "不符", "错误", "错", "×", "否", "非", "false", "no")
 JUDGE_TRUE_PHRASES = ("正确", "对", "√", "是", "true", "yes")
 # 单字符类：必须"完全相等"才认（否则任意含 b/f/1 的文本都会被误判）
-JUDGE_FALSE_EXACT = {"f", "n", "0", "b", "x"}
-JUDGE_TRUE_EXACT = {"t", "y", "1", "a"}
+JUDGE_FALSE_EXACT = {"f", "fa", "n", "0", "b", "x"}
+JUDGE_TRUE_EXACT = {"t", "tr", "y", "1", "a"}
 
 
 def judge_index(text):
@@ -523,6 +526,51 @@ def judge_index(text):
     if t in JUDGE_TRUE_EXACT:
         return 0
     return None
+
+
+def find_answer_options(options, answer, qtype):
+    """只返回能唯一、完整映射到当前选项的答案。"""
+    raw = str(answer or "").strip()
+    if not raw:
+        return []
+    labels = {str(o.get("letter") or "").upper(): o for o in options}
+    if qtype == "judge":
+        if raw.upper() in labels:
+            return [labels[raw.upper()]]
+        truth = judge_index(raw)
+        if truth is not None:
+            matches = [o for o in options if judge_index(o.get("text")) == truth]
+            if len(matches) == 1:
+                return matches
+    letters = list(dict.fromkeys(_parse_letters(raw)))
+    if letters and all(letter in labels for letter in letters):
+        return [labels[letter] for letter in letters] if qtype == "multi" or len(letters) == 1 else []
+
+    choices = [(_norm(o.get("text")), o) for o in options]
+    normalized = _norm(raw)
+    exact = [o for text, o in choices if normalized and text == normalized]
+    if exact:
+        return exact if len(exact) == 1 else []
+    parts = split_answer_parts(raw) if qtype == "multi" else [raw]
+    targets = []
+    for part in dict.fromkeys(_norm(part) for part in parts):
+        if not part:
+            return []
+        matches = [o for text, o in choices if part == text]
+        if not matches:
+            matches = [o for text, o in choices if
+                       (len(part) >= 3 and part in text) or (len(text) >= 4 and text in part)]
+        if len(matches) != 1 or any(matches[0] is target for target in targets):
+            return []
+        targets.extend(matches)
+    return targets
+
+
+def answer_fits_options(answer, options, qtype):
+    if qtype == "text":
+        return bool(str(answer or "").strip())
+    targets = find_answer_options(options, answer, qtype)
+    return bool(targets) and (qtype != "multi" or len(options) < 3 or len(targets) >= 2)
 
 
 def fill_answer(q, answer, log):
@@ -569,71 +617,12 @@ def fill_answer(q, answer, log):
             return False
         return False
 
-    targets = []
-    letters = _parse_letters(answer)
-    # 护栏：字母必须落在本题选项范围内，且每个字母都对应一个真实选项；
-    # 否则视为"文本答案里恰好含字母"（如 Cooling → C），不按字母解析
-    if letters:
-        n_opt = len(q.options)
-        if any(ord(c) - 64 > n_opt for c in letters):
-            letters = []
-        elif q.options and not all(
-            any((o.get("letter") or "").startswith(c) for o in q.options)
-            for c in letters
-        ):
-            letters = []
-    if letters:
-        for letter in letters:
-            # 优先按选项自带字母匹配（更可靠），再退回按顺序取第 N 个
-            t = next((o for o in q.options if o.get("letter") == letter), None)
-            if t is None:
-                idx = ord(letter) - 65
-                if 0 <= idx < len(q.options):
-                    t = q.options[idx]
-            if t is not None and all(t is not x for x in targets):
-                targets.append(t)
+    targets = find_answer_options(q.options, answer, q.type)
     if not targets:
-        # 文本型答案：按"片段"逐个匹配选项（多选答案是多个片段时，必须全部命中，否则会漏选）
-        parts = split_answer_parts(answer)
-        norm_ans = _norm(answer)
-        for o in q.options:
-            norm_opt = _norm(o["text"])
-            if not norm_opt:
-                continue
-            hit = False
-            for p in parts:
-                np_ = _norm(p)
-                if not np_:
-                    continue
-                if np_ == norm_opt or np_ in norm_opt or (len(norm_opt) >= 4 and norm_opt in np_):
-                    hit = True
-                    break
-            if not hit and norm_ans and (norm_ans in norm_opt or (len(norm_opt) >= 6 and norm_opt in norm_ans)):
-                hit = True
-            if hit:
-                targets.append(o)
-    # 单选/判断：文本匹配命中多个选项时，只保留**最贴合的那个**（否则点多个等于乱选）
-    if q.type in ("single", "judge") and len(targets) > 1:
-        norm_ans = _norm(str(answer))
-        best, best_len = None, -1
-        for t in targets:
-            no = _norm(t.get("text") or "")
-            if no and no in norm_ans and len(no) > best_len:
-                best, best_len = t, len(no)
-        if best is None:
-            best = targets[0]           # 无法区分就取第一个（与页面顺序一致）
-        log.warning(f"  ⚠ 单选题匹配到 {len(targets)} 个选项 → 只取最贴合的「{(best.get('text') or '')[:14]}」")
-        targets = [best]
-    if not targets and len(q.options) == 1:
-        targets = q.options
-    if not targets:
+        log.warning("  答案无法完整、唯一地匹配到当前选项，本题按未作答处理")
         return False
-    # 多选题：核对"应选数量"与"实际命中数量"，漏选时告警（多选要求选全才得分）
+    # 多选题只有一项命中时保留额外的漏选防护。
     if q.type == "multi":
-        want = len(letters) if letters else len(split_answer_parts(answer))
-        if want >= 2 and len(targets) < want:
-            log.warning(f"  ⚠ 多选题可能漏选：答案要求 {want} 项，仅匹配到 {len(targets)} 项"
-                        f"（答案：{str(answer)[:30]}）")
         if len(targets) <= 1 and len(q.options) >= 3:
             # 真机踩坑（12-10 13:57）：多选题只落到 1 项照样提交，还记成「已作答」。
             # 漏选 = 部分分甚至 0 分，比留空更糟（留空至少不会被当成答对）。
@@ -654,7 +643,7 @@ def fill_answer(q, answer, log):
 
     # 选后自检：先等前端回调落库，再读隐藏域。补选/取消前必须确认真实
     # checked 状态——对已选 checkbox 再 click 等于取消，绝不能盲点。
-    want = set(letters) if letters else {o.get("letter") for o in targets if o.get("letter")}
+    want = {o.get("letter") for o in targets if o.get("letter")}
     check_set = q.type == "multi" or bool(
         want and all(len(x) == 1 and x.isalpha() for x in want))
     if ok and check_set:
@@ -810,8 +799,10 @@ def submit_quiz(page, log, humanizer=None):
 
     def _on_response(r):
         url = (r.url or "").lower()
-        if any(k in url for k in ("submit", "answer", "quiz", "test", "score", "result")):
-            evidence.append((r.status, url))
+        if r.request.method in ("POST", "PUT", "PATCH") and any(
+            keyword in url for keyword in ("submit", "answer", "quiz", "test", "score", "result")
+        ):
+            evidence.append(r.status)
 
     listener_ok = True
     try:
@@ -820,22 +811,24 @@ def submit_quiz(page, log, humanizer=None):
         listener_ok = False
 
     try:
-        if humanizer is not None:
-            humanizer.click(getattr(page, "page", page), btn, timeout=5000)
-        else:
-            btn.click(timeout=3000)
-    except Exception as exc:  # noqa: BLE001
-        log.warning(f"  点击提交按钮失败: {str(exc)[:60]}")
-        return False
-    _wait(page, 2000)
-
-    try:
+        try:
+            if humanizer is not None:
+                humanizer.click(getattr(page, "page", page), btn, timeout=5000)
+            else:
+                btn.click(timeout=3000)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"  点击提交按钮失败: {str(exc)[:60]}")
+            return False
+        _wait(page, 2000)
         for attempt in range(1, 4):
             if _confirm_dialog(page, log):
                 _wait(page, 3000)
+            if evidence and evidence[-1] >= 400:
+                log.warning(f"  提交请求返回 HTTP {evidence[-1]}，本次提交未确认")
+                return False
             if _submit_button(page) is None:
                 after_url = getattr(page, "url", "")
-                ok = bool(evidence) or bool(
+                ok = bool(evidence and 200 <= evidence[-1] < 400) or bool(
                     before_url and after_url and before_url != after_url)
                 if ok:
                     log.info("  提交成功（有请求/页面变化证据）")
@@ -1042,33 +1035,8 @@ def _tiku_text_to_letters(text, options, qtype="single"):
 
     多选可能返回 "爱岗敬业#诚实守信" / "爱岗敬业、诚实守信"，逐个片段对齐后合并。
     """
-    from .online_answer import match_option_by_text
-    txt = str(text or "").strip()
-    if not txt:
-        return None
-    if qtype == "judge":
-        idx = judge_index(txt)
-        if idx is None:
-            return match_option_by_text(txt, options)
-        for o in options or []:
-            t = (o.get("text") or "")
-            if (idx == 0 and re.search(r"对|正确|√|是", t)) or \
-               (idx == 1 and re.search(r"错|不正确|不对|×|否", t)):
-                return o.get("letter") or ("TR" if idx == 0 else "FA")
-        return None
-
-    if qtype != "multi":
-        return match_option_by_text(txt, options)
-
-    parts = [x for x in re.split(r"[#＃、；;，,\s]+", txt) if x.strip()]
-    letters = []
-    for part in parts:
-        got = match_option_by_text(part, options)
-        if got and got not in letters:
-            letters.append(got)
-    if len(letters) >= 2:
-        return "".join(sorted(letters))
-    return match_option_by_text(txt, options)
+    targets = find_answer_options(options, text, qtype)
+    return "".join(sorted(o["letter"] for o in targets)) or None
 
 
 def run_quiz(session, cfg, log, page, popup, bank, online=None, humanizer=None):
@@ -1129,6 +1097,9 @@ def run_quiz(session, cfg, log, page, popup, bank, online=None, humanizer=None):
         # 1) 本地题库优先（未验证的联网答案会标注出来）
         hit = bank.lookup(q.stem)
         answer = hit["answer"] if isinstance(hit, dict) else hit
+        if answer is not None and not answer_fits_options(answer, q.options, q.type):
+            log.warning("  本地候选答案与本页选项不符，继续查其他来源")
+            answer = None
         source = "本地题库" if (isinstance(hit, dict) and hit.get("verified")) else "本地题库(未验证)"
         # 2) 题库未命中 → 大模型（若启用）→ 联网搜题
         rec_source = "online"
@@ -1145,7 +1116,8 @@ def run_quiz(session, cfg, log, page, popup, bank, online=None, humanizer=None):
                     cres = online.search_cross(session.context, q.stem, q.options, q.type)
                     if cres.get("agree"):
                         fresh = cres.get("answer")
-                if fresh is not None and _norm(str(fresh)) != _norm(str(answer)):
+                if (answer_fits_options(fresh, q.options, q.type)
+                        and _norm(str(fresh)) != _norm(str(answer))):
                     log.warning(f"  本地未验证答案 {str(answer)[:18]} 与联网双源 {str(fresh)[:18]} "
                                 f"不一致 → 采信联网")
                     answer = fresh
@@ -1158,7 +1130,7 @@ def run_quiz(session, cfg, log, page, popup, bank, online=None, humanizer=None):
             ta, tkind, tprov, tnote = tiku.query(q.stem, q.options, q.type)
             if ta:
                 mapped = ta if tkind == "letter" else _tiku_text_to_letters(ta, q.options, q.type)
-                if mapped:
+                if answer_fits_options(mapped, q.options, q.type):
                     answer, rec_source, source = mapped, "tiku", f"题库({tprov})"
                     log.info(f"  题库作答（{tprov}）：{q.stem[:24]}… → {mapped}"
                              + ("" if tkind == "letter" else f"（原文 {ta[:16]}）"))
@@ -1172,7 +1144,7 @@ def run_quiz(session, cfg, log, page, popup, bank, online=None, humanizer=None):
             if la and conf < min_conf:
                 log.warning(f"  大模型置信度 {conf:.2f} < 门槛 {min_conf:.2f} → 放弃该题（宁缺勿错）")
                 la = None
-            if la:
+            if answer_fits_options(la, q.options, q.type):
                 answer = la
                 rec_source = "llm"
                 source = f"大模型(置信{conf:.1f})"
@@ -1189,7 +1161,7 @@ def run_quiz(session, cfg, log, page, popup, bank, online=None, humanizer=None):
                 if need_verify:
                     cres = online.search_cross(session.context, q.stem, q.options, q.type)
                     sa = cres.get("answer")
-                    if sa:
+                    if answer_fits_options(sa, q.options, q.type):
                         same = same_answer(str(sa), str(la), q.options)
                         log.info(f"  大模型交叉复核：搜索={sa} / 模型={la} → "
                                  + ("一致 ✔" if same else "不一致 ⚠"))
@@ -1232,10 +1204,12 @@ def run_quiz(session, cfg, log, page, popup, bank, online=None, humanizer=None):
                 source = "联网搜索"
         # ★ 多选题完整性：没答案或只选到 1 项（漏选=部分分/0 分）→ 补搜完整答案列表
         if q.type == "multi" and online is not None and (
-                answer is None or len(re.sub(r"[^A-Za-z]", "", str(answer))) < 2):
+                len(find_answer_options(q.options, answer, q.type)) < 2):
             try:
                 full_ans, ev = online.search_multi_full(session.context, q.stem, q.options)
-                if full_ans and (answer is None or set(full_ans) >= set(re.sub(r"[^A-Za-z]", "", str(answer)))):
+                current = {o["letter"] for o in find_answer_options(q.options, answer, q.type)}
+                full = {o["letter"] for o in find_answer_options(q.options, full_ans, q.type)}
+                if len(full) >= 2 and current <= full:
                     answer, rec_source = full_ans, "online"
                     source = "多选补全(逐选项核对)"
                     log.info(f"  ☑ 多选补全：{q.stem[:22]}… → {full_ans}"

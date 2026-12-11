@@ -1011,6 +1011,8 @@ class _LiveEl:
             t = max(0.0, float(arg or 0))
             self.seeks.append(t)
             self.ct = t
+            if len(self.seeks) > 1:
+                self.ended = False
             return self.ct
         if js is video_mod.JS_PLAY:
             self.paused = False
@@ -1065,9 +1067,25 @@ video_mod.detect_completion_ratio = lambda page, default=None: 0.9
 video_mod.probe_playback_rate = lambda el, rate=3.0: 1.0
 video_mod.tick_video_overlays = lambda page, log, quiz_solver=None, **kw: ""
 
+clock20 = 0.0
+current20 = None
+_orig_time20 = (video_mod.time.monotonic, video_mod.time.sleep)
+
+
+def advance20(seconds):
+    global clock20
+    clock20 += seconds
+    if not current20.paused and not current20.ended:
+        current20.ct = min(current20.dur, current20.ct + seconds)
+        current20.ended = current20.ct >= current20.dur
+
+
+video_mod.time.monotonic = lambda: clock20
+video_mod.time.sleep = advance20
 try:
     # ① 进度已在 95%：必须回到片头，并按真实观看秒数判定
     el20 = _LiveEl(dur=4.0)
+    current20 = el20
     video_mod.find_video_element = lambda page, timeout_s=30: (None, el20)
     st20, note20 = video_mod.play_video(
         session20, cfg20, log20, _LivePage20(), popup20, None,
@@ -1080,6 +1098,7 @@ try:
 
     # ② 播放器直接报 ended 但累计不足：必须回到片头继续，而不是判完成
     el20b = _LiveEl(dur=4.0, ended=True)
+    current20 = el20b
     video_mod.find_video_element = lambda page, timeout_s=30: (None, el20b)
     st20b, note20b = video_mod.play_video(
         session20, cfg20, log20, _LivePage20(), popup20, None,
@@ -1088,6 +1107,7 @@ try:
     assert st20b == "done", (st20b, note20b)
     assert len(el20b.seeks) >= 2, el20b.seeks  # 开头一次 + ended 回片头一次
 finally:
+    video_mod.time.monotonic, video_mod.time.sleep = _orig_time20
     for name, fn in _orig20.items():
         setattr(video_mod, name, fn)
 

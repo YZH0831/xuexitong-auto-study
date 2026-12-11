@@ -10,12 +10,15 @@ import errno
 import glob
 import hashlib
 import http.client
+import io
 import json
+import math
 import os
 import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -79,6 +82,8 @@ if str(ROOT) not in sys.path:
 
 LOCK = threading.Lock()
 START_LOCK = threading.Lock()   # 串行化 /api/run，防止连点同时起两个刷课进程
+FETCH_LOCK = threading.Lock()
+CONFIG_LOCK = threading.Lock()
 PROC: subprocess.Popen | None = None
 PROC_CMD = ""
 PROC_START = 0.0
@@ -143,6 +148,11 @@ def focus_window() -> bool:
             nonlocal found
             if not u.IsWindowVisible(hwnd):
                 return True
+            # The taskbar can keep a visible, same-titled Explorer proxy after Edge closes.
+            window_class = ctypes.create_unicode_buffer(64)
+            u.GetClassNameW(hwnd, window_class, len(window_class))
+            if window_class.value != "Chrome_WidgetWin_1":
+                return True
             n = u.GetWindowTextLengthW(hwnd)
             if n:
                 buf = ctypes.create_unicode_buffer(n + 1)
@@ -153,8 +163,6 @@ def focus_window() -> bool:
             return True
 
         u.EnumWindows(_each, 0)
-        if not found:
-            found = u.FindWindowW(None, WINDOW_TITLE)
         if not found or not u.IsWindowVisible(found):
             return False
         # 仅在最小化时恢复，避免把已最大化的窗口还原成普通大小
@@ -425,11 +433,24 @@ def newest_run_log() -> Path | None:
 
 
 def tail_text(path: Path | None, n: int = 240) -> list[str]:
-    if not path or not path.exists():
+    if not path or n <= 0:
         return []
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as f:
-            return f.readlines()[-n:]
+        with path.open("rb") as f:
+            pos = f.seek(0, os.SEEK_END)
+            # 每次轮询最多读 1 MiB。即使日志里有异常长的单行，也保留文件末尾。
+            budget = 1024 * 1024
+            chunks, breaks = [], 0
+            while pos and budget and breaks <= n:
+                size = min(pos, budget, 64 * 1024)
+                pos -= size
+                budget -= size
+                f.seek(pos)
+                chunk = f.read(size)
+                chunks.append(chunk)
+                breaks += chunk.count(b"\n")
+        text = b"".join(reversed(chunks)).decode("utf-8", errors="replace")
+        return io.StringIO(text, newline=None).readlines()[-n:]
     except OSError:
         return []
 
@@ -447,19 +468,19 @@ def external_active() -> bool:
 
 def parse_progress(lines: list[str]) -> dict:
     text = "".join(lines[-120:])
-    m = None
-    for m in re.finditer(r"进度\s+(\d+)/(\d+)s\s*\((\d+)%\)", text):
-        pass
-    if m:
-        return {"cur": int(m.group(1)), "total": int(m.group(2)), "pct": int(m.group(3))}
-    return {"cur": 0, "total": 0, "pct": 0}
+    progress = {"cur": 0, "total": 0, "pct": 0}
+    for match in re.finditer(r"进度\s+(\d{1,10})/(\d{1,10})s\s*\((\d{1,3})%\)", text):
+        current, total, percent = map(int, match.groups())
+        if total and current <= total and percent <= 100:
+            progress = {"cur": current, "total": total, "pct": percent}
+    return progress
 
 
 def version() -> str:
     try:
-        return (ROOT / "VERSION").read_text(encoding="utf-8").strip() or "1.3.2"
-    except OSError:
-        return "1.3.2"
+        return (ROOT / "VERSION").read_text(encoding="utf-8").strip() or "1.3.3"
+    except (OSError, UnicodeError):
+        return "1.3.3"
 
 
 def status_payload() -> dict:
@@ -501,10 +522,12 @@ def start_job(cmd: str, force: bool = False, select: str = "", lessons: str = ""
         with LOCK:
             if PROC is not None and PROC.poll() is None:
                 return False, "已有任务在运行"
+        if FETCH_LOCK.locked():
+            return False, "正在拉取课程，请完成后再启动任务"
         if not force and external_active():
             return False, "检测到外部刷课实例正在运行，可能触发多终端顶号"
-        LOGS.mkdir(exist_ok=True)
         try:
+            LOGS.mkdir(exist_ok=True)
             fh = CONSOLE_LOG.open("w", encoding="utf-8", errors="replace")
         except OSError as e:
             return False, f"无法写控制台日志：{e}"
@@ -582,26 +605,27 @@ LOG_PREFIX_RE = re.compile(r"^\S+\s+\[(?:INFO|WARNING|ERROR|DEBUG|CRITICAL)\]\s*
 def candidates_from_log() -> list[dict]:
     """从最近的运行日志里提取课程清单；最新日志还没写到课程段就往前翻。"""
     files = sorted((Path(f) for f in glob.glob(str(LOGS / "run_*.log"))),
-                   key=lambda p: p.stat().st_mtime, reverse=True)[:8]
+                   key=_mtime, reverse=True)[:8]
     for p in files:
+        out, seen = [], set()
         try:
-            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            with p.open(encoding="utf-8", errors="replace") as lines:
+                for raw in lines:
+                    m = LOG_COURSE_RE.match(LOG_PREFIX_RE.sub("", raw))
+                    if not m:
+                        continue
+                    status, name, reason = (part.strip() for part in m.groups())
+                    if status not in COURSE_STATUS or not name or name in seen or len(name) > 40:
+                        continue
+                    seen.add(name)
+                    out.append({"label": "", "name": name, "status": status,
+                                "reason": reason, "course_id": ""})
+                    if len(out) == 40:
+                        break
         except OSError:
             continue
-        out, seen = [], set()
-        for raw in lines:
-            line = LOG_PREFIX_RE.sub("", raw)
-            m = LOG_COURSE_RE.match(line)
-            if not m:
-                continue
-            status, name, reason = m.group(1).strip(), m.group(2).strip(), m.group(3).strip()
-            if status not in COURSE_STATUS or not name or name in seen or len(name) > 40:
-                continue
-            seen.add(name)
-            out.append({"label": "", "name": name, "status": status,
-                        "reason": reason, "course_id": ""})
         if out:
-            return out[:40]
+            return out
     return []
 
 
@@ -626,20 +650,58 @@ def parse_courses(text: str) -> list[dict]:
 
 def load_courses() -> dict:
     try:
-        d = json.loads(COURSES_CACHE.read_text(encoding="utf-8"))
-        if isinstance(d, dict) and isinstance(d.get("items"), list) and d["items"]:
-            d.setdefault("source", "cache")
-            return d
-    except (OSError, ValueError):
-        pass
+        data = json.loads(COURSES_CACHE.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        data = {}
+    raw_items = data.get("items") if isinstance(data, dict) else None
+    if isinstance(raw_items, list):
+        items = []
+        for item in raw_items:
+            if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"].strip():
+                items.append({key: item.get(key) if isinstance(item.get(key), str) else ""
+                              for key in ("label", "name", "status", "reason", "course_id")})
+        if items:
+            try:
+                ts = float(data.get("ts") or 0)
+            except (TypeError, ValueError, OverflowError):
+                ts = 0
+            if not math.isfinite(ts) or not 0 < ts <= time.time():
+                ts = 0
+            return {"ts": ts, "items": items, "source": "cache",
+                    "need_refresh": not ts or len(items) != len(raw_items)}
     items = candidates_from_log()
     return {"ts": 0, "items": items, "source": "log" if items else "",
             "need_refresh": True}
 
 
+def write_atomic(path: Path, data: bytes):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        temp_path = Path(tmp.name)
+        try:
+            tmp.write(data)
+            tmp.close()
+            temp_path.replace(path)
+        finally:
+            tmp.close()
+            temp_path.unlink(missing_ok=True)
+
+
 def fetch_courses(force: bool = False) -> tuple[bool, str, list[dict]]:
-    if external_active() and not force:
-        return False, "刷课实例正在运行，拉取课程要再开一个浏览器，容易触发多终端顶号。等这一轮跑完再拉。", []
+    with START_LOCK:
+        with LOCK:
+            if PROC is not None and PROC.poll() is None:
+                return False, "请先等待当前任务结束，再拉取课程", []
+        if not force and external_active():
+            return False, "刷课实例正在运行，拉取课程要再开一个浏览器，容易触发多终端顶号。等这一轮跑完再拉。", []
+        if not FETCH_LOCK.acquire(blocking=False):
+            return False, "正在拉取课程，请勿重复提交", []
+    try:
+        return _fetch_courses()
+    finally:
+        FETCH_LOCK.release()
+
+
+def _fetch_courses() -> tuple[bool, str, list[dict]]:
     try:
         r = subprocess.run([str(PY), "-u", "main.py", "--config", "config.yaml", "--list-courses"],
                            cwd=str(ROOT), stdout=subprocess.PIPE,
@@ -650,15 +712,17 @@ def fetch_courses(force: bool = False) -> tuple[bool, str, list[dict]]:
         return False, "拉取超时（240 秒），请重试", []
     except OSError as e:
         return False, f"无法运行：{e}", []
+    if r.returncode:
+        return False, f"拉取课程进程异常退出（退出码 {r.returncode}）", []
     items = parse_courses(text)
     if not items:
         return False, "没有解析到课程，请确认已登录学习通（可能需要扫码）", []
     try:
         COURSES_CACHE.parent.mkdir(exist_ok=True)
-        COURSES_CACHE.write_text(json.dumps({"ts": time.time(), "items": items},
-                                            ensure_ascii=False, indent=1), encoding="utf-8")
+        data = json.dumps({"ts": time.time(), "items": items}, ensure_ascii=False, indent=1)
+        write_atomic(COURSES_CACHE, data.encode("utf-8"))
     except OSError:
-        pass
+        return True, f"已获取 {len(items)} 门课程，本次清单未能写入缓存", items
     return True, f"已获取 {len(items)} 门课程", items
 
 
@@ -689,6 +753,7 @@ def open_target(target: str) -> tuple[bool, str]:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "CXConsole/1.0"
+    timeout = 8
 
     def log_message(self, fmt, *args):
         pass  # 静默，避免刷屏
@@ -717,18 +782,33 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def _json(self, obj, code: int = 200):
-        self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8", errors="backslashreplace"),
                    "application/json; charset=utf-8")
 
-    def _body(self) -> dict:
+    def _body(self) -> dict | None:
         try:
+            if self.headers.get("Transfer-Encoding"):
+                raise ValueError
             n = int(self.headers.get("Content-Length") or 0)
-            if n <= 0 or n > 2_000_000:
+            if n == 0:
                 return {}
-            parsed = json.loads(self.rfile.read(n).decode("utf-8"))
-            return parsed if isinstance(parsed, dict) else {}
-        except (ValueError, UnicodeDecodeError):
-            return {}
+            if n > 2_000_000:
+                self._json({"ok": False, "message": "请求体超过大小限制"}, 413)
+                return None
+            if n < 0:
+                raise ValueError
+            raw = self.rfile.read(n)
+            if len(raw) != n:
+                raise ValueError
+            parsed = json.loads(raw.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError
+            return parsed
+        except TimeoutError:
+            self._json({"ok": False, "message": "读取请求体超时"}, 408)
+        except (ValueError, RecursionError):
+            self._json({"ok": False, "message": "请求体必须是有效的 UTF-8 JSON 对象"}, 400)
+        return None
 
     def do_GET(self):
         touch()
@@ -766,8 +846,10 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/config":
             try:
                 self._json({"ok": True, "text": CONFIG.read_text(encoding="utf-8")})
+            except UnicodeError:
+                self._json({"ok": False, "message": "配置文件必须使用 UTF-8 编码"}, 422)
             except OSError as e:
-                self._json({"ok": False, "error": str(e)}, 500)
+                self._json({"ok": False, "message": str(e), "error": str(e)}, 500)
             return
         if p == "/api/courses":
             # ★ 2026-11-30：打开「选择课程」只读缓存/历史日志，绝不自动拉课程。
@@ -779,7 +861,7 @@ class Handler(BaseHTTPRequestHandler):
             stale = (not ts) or (time.time() - ts > COURSES_TTL_S)
             self._json({"items": d.get("items") or [], "ts": ts,
                         "source": d.get("source") or "",
-                        "stale": bool(stale), "refreshing": False,
+                        "stale": bool(stale), "refreshing": FETCH_LOCK.locked(),
                         "need_refresh": bool(d.get("need_refresh"))})
             return
         if p == "/api/reports":
@@ -805,6 +887,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         p = self.path.split("?", 1)[0]
         data = self._body()
+        if data is None:
+            return
+        if p in ("/api/run", "/api/courses/fetch") and not isinstance(data.get("force", False), bool):
+            self._json({"ok": False, "message": "force 必须是布尔值"}, 400)
+            return
         if p == "/api/run":
             ok, msg = start_job(str(data.get("cmd", "")), bool(data.get("force")),
                                 str(data.get("select") or ""), str(data.get("lessons") or ""))
@@ -840,20 +927,24 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(text, str):
                 self._json({"ok": False, "message": "内容为空"}, 400)
                 return
-            if yaml is not None:
-                try:
-                    parsed = yaml.safe_load(text)
-                except yaml.YAMLError as e:
-                    self._json({"ok": False, "message": f"YAML 语法有误，未保存：{e}"}, 400)
-                    return
-                if not isinstance(parsed, dict):
-                    self._json({"ok": False, "message": "配置顶层必须是键值对（YAML 字典），未保存"}, 400)
-                    return
+            if yaml is None:
+                self._json({"ok": False, "message": "缺少 PyYAML，请运行 setup.bat 修复后再保存"}, 503)
+                return
+            from cxlab.config import ConfigError, parse_config
             try:
-                if CONFIG.exists() and not (ROOT / "config.yaml.webbak").exists():
-                    (ROOT / "config.yaml.webbak").write_bytes(CONFIG.read_bytes())
-                CONFIG.write_text(text, encoding="utf-8")
-                self._json({"ok": True, "message": "已保存，原配置备份为 config.yaml.webbak"})
+                contents = text.encode("utf-8")
+                parse_config(text, allow_empty=False)
+            except (ConfigError, UnicodeError) as e:
+                self._json({"ok": False, "message": f"配置未保存：{e}"}, 400)
+                return
+            try:
+                with CONFIG_LOCK:
+                    backup = ROOT / "config.yaml.webbak"
+                    if CONFIG.exists() and not backup.exists():
+                        write_atomic(backup, CONFIG.read_bytes())
+                    write_atomic(CONFIG, contents)
+                    message = "已保存，原配置备份为 config.yaml.webbak" if backup.exists() else "已保存"
+                self._json({"ok": True, "message": message})
             except OSError as e:
                 self._json({"ok": False, "message": str(e)}, 500)
             return

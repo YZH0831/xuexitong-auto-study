@@ -11,6 +11,8 @@ import re
 import time
 from pathlib import Path
 
+from .quiz import answer_fits_options, find_answer_options
+
 JS_PLAY = """
 (el, rate) => {
   try { el.muted = true; } catch (e) {}
@@ -782,7 +784,7 @@ def solve_video_quiz(frame, log, solver, quiz_root=None, dump_dir=None, tag=""):
                 log.warning(f"  ⚠ 选项解析可能不全：选择器命中 {len(options)} 个，"
                             f"容器内却有 {raw_inputs} 个 input → 已导出 DOM")
                 _dump_quiz_dom(root, frame, log, dump_dir, tag or "optcount")
-            key = (title or "")[:60]
+            key = title
             if key in _WRONG_STEMS:
                 return False, f"该弹题本轮已被平台判错，不再自动提交：{key[:24]}"
             # 同一道题失败过就不再反复搜：否则弹题挂在页面上，播放循环会一直重试，
@@ -796,19 +798,9 @@ def solve_video_quiz(frame, log, solver, quiz_root=None, dump_dir=None, tag=""):
             if not answer:
                 return False, f"视频弹题未得到答案：{title[:30]}"
             solved_pairs.append((key, title, str(answer)))
-            # 联网搜题可能返回选项正文（如"以上都是"）而非字母 → 按正文反查字母
-            try:
-                from .online_answer import resolve_letters
-                letters = resolve_letters(str(answer), opts)
-            except Exception:  # noqa: BLE001
-                letters = set()
-            if not letters:
-                letters = set(re.findall(r"[A-Z]", str(answer).upper()))
-            if not letters:
-                if str(answer).strip() in ("对", "正确", "√"):
-                    letters = {"A"}
-                elif str(answer).strip() in ("错", "不正确", "×"):
-                    letters = {"B"}
+            letters = {opt["letter"] for opt in find_answer_options(opts, answer, qtype)}
+            if not letters or (is_multi and qtype == "multi" and len(options) >= 3 and len(letters) < 2):
+                return False, f"视频弹题答案无法完整匹配当前选项：{str(answer)[:40]}"
             clicked = 0
             missed = []
             for i, opt in enumerate(options):
@@ -1014,7 +1006,7 @@ def build_popup_solver(session, cfg, log, llm=None):
         if bank is not None:
             try:
                 hit = bank.lookup(stem)
-                if hit and hit.get("answer"):
+                if hit and answer_fits_options(hit.get("answer"), options, qtype):
                     src = hit.get("source", "online")
                     log.info(f"  视频弹题命中本地题库（{src}）：{stem[:24]}… → {hit['answer']}")
                     return hit["answer"], (0.95 if hit.get("verified") else 0.7), \
@@ -1041,7 +1033,7 @@ def build_popup_solver(session, cfg, log, llm=None):
                                     f"→ 弹题不再联网，把额度留给章节测验")
                     else:
                         ans = online.search(session.context, stem, options, qtype)
-                if ans:
+                if answer_fits_options(ans, options, qtype):
                     log.info(f"  视频弹题联网作答：{stem[:24]}… → {ans}")
                     if agree:
                         log.info("  该答案双源一致")
@@ -1061,10 +1053,10 @@ def build_popup_solver(session, cfg, log, llm=None):
         if llm is not None:
             try:
                 ans, conf, reason = llm.solve(stem, options, qtype)
-                if ans:
+                if answer_fits_options(ans, options, qtype):
                     log.info(f"  视频弹题大模型作答：{stem[:24]}… → {ans}")
                     _remember(stem, ans, qtype, "llm")
-                return ans, conf, reason
+                    return ans, conf, reason
             except Exception as exc:  # noqa: BLE001
                 log.warning(f"  视频弹题大模型异常: {str(exc)[:80]}")
         return None, 0.0, "联网搜题与大模型均未得出答案"
@@ -1183,7 +1175,7 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
 
     limit_s = float(vcfg.timeout_per_video_min) * 60
     poll = max(1.0, float(vcfg.poll_interval_s))
-    start = time.time()
+    start = time.monotonic()
     last_ct = -1.0
     stall = 0
     no_dur = 0
@@ -1193,7 +1185,8 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
     last_overlay_check = 0.0
     # 直播回放的真实观看累计（仅“在播 + 页面可见 + 1x”时计时）
     real_watch = 0.0
-    last_tick = time.time()
+    last_tick = start
+    last_visible = False
     seek_blocked = False
     # 每 45 秒动一次鼠标：鼠标长时间静止时平台可能判为挂机、不计观看时长
     # （实测纯视频章节全部复核失败，而带测验的章节因做题时鼠标在动反而成功）
@@ -1204,6 +1197,10 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
     rate_resets = 0            # 播放器把倍速改回去的次数
 
     while True:
+        elapsed = time.monotonic() - start
+        if elapsed >= limit_s:
+            return "failed", (f"播放超时（{vcfg.timeout_per_video_min} 分钟），"
+                              f"最后已知进度 {max(last_ct, 0.0):.0f}s")
         # 平台弹出「多终端登录」提示：这条只是"有设备登入"的通知，本程序自身重新登录
         # 也会触发。交给 keepalive（_ensure_session）做权威探测并给出结论：
         #   - 未被顶号（会话探测正常）→ 继续播放当前视频，不中断、不空等、不重登；
@@ -1233,16 +1230,27 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
                 log.debug(f"keepalive 回调异常（忽略）: {str(exc)[:60]}")
         popup.tick(page)
         session.keep_alive()
-        elapsed = time.time() - start
+        elapsed = time.monotonic() - start
+        if elapsed >= limit_s:
+            continue  # 会话恢复也可能耗时，下轮直接走统一的超时出口。
         try:
             state = el.evaluate(JS_STATE)
+            if not isinstance(state, dict):
+                raise ValueError("播放器未返回有效状态")
         except Exception:  # noqa: BLE001
-            frame2, el2 = find_video_element(page, timeout_s=8)
+            frame2, el2 = find_video_element(page, timeout_s=min(8.0, limit_s - elapsed))
             if el2 is None:
+                if time.monotonic() - start >= limit_s:
+                    continue
                 return "manual", "视频元素丢失（页面可能已跳转）"
             el = el2
             if frame2 is not None:
                 frame = frame2
+            last_ct = -1.0
+            stall = 0
+            remaining = limit_s - (time.monotonic() - start)
+            if remaining > 0:
+                time.sleep(min(0.25, remaining))
             continue
 
         # ★ 倍速保持：播放器常把 playbackRate 偷偷改回 1x（防刷课）。
@@ -1302,9 +1310,11 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
 
         # 平台规则：观看时「不可离开或将页面最小化」；后台运行可能导致不计时
         hidden_now = False
+        visibility_known = False
         try:
             vis = page.evaluate(JS_VISIBILITY)
-            if vis and vis.get("hidden"):
+            visibility_known = isinstance(vis, dict) and isinstance(vis.get("hidden"), bool)
+            if visibility_known and vis["hidden"]:
                 hidden_now = True
                 hidden_ticks += 1
                 if hidden_ticks in (2, 30):
@@ -1315,13 +1325,18 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
         except Exception:  # noqa: BLE001
             pass
 
-        # 真实观看累计：只在“正在播 + 页面可见 + 1x”时计时，
-        # 因为平台按真实时长核验，倍速与后台都不计入。
-        now = time.time()
-        if require_real_watch:
-            if (not state.get("paused")) and (not hidden_now) and rate <= 1.01:
-                real_watch += max(0.0, now - last_tick)
+        dur = state.get("dur", 0)
+        ct = state.get("ct", 0)
+        now = time.monotonic()
+        visible = visibility_known and not hidden_now
+        if require_real_watch and last_ct >= 0 and last_visible and visible:
+            # 等待缓冲时 paused 也可能为 False。只累计确实前进的、符合正常倍速的部分。
+            delta = ct - last_ct
+            observed = now - last_tick
+            if 0.99 <= actual_rate <= 1.01 and 0 < delta <= observed + 0.5:
+                real_watch += min(delta, observed)
         last_tick = now
+        last_visible = visible
 
         # 拟人保活：播放期间定期小幅移动鼠标（不点击，避免把视频点暂停），
         # 让平台看到"人还在看"，避免防挂机机制把这段时间判为无效观看。
@@ -1339,8 +1354,6 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
             except Exception:  # noqa: BLE001
                 pass
 
-        dur = state.get("dur", 0)
-        ct = state.get("ct", 0)
         if expected_duration and dur > 0 and not duration_matches(dur, expected_duration):
             return "manual", (f"播放器加载的不是目标小任务点视频"
                              f"（{dur:.0f}s vs 目标 {expected_duration:.0f}s）")
@@ -1352,7 +1365,7 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
                 log.info(f"  已真实观看 {real_watch/60:.1f} 分钟"
                          f"（需 {need/60:.1f} 分钟）→ 完成")
                 break
-            if reached:
+            if state.get("ended") or (dur > 0 and ct >= dur - 0.05):
                 if need > 0:
                     if seek_blocked:
                         return "manual", (f"回放不允许拖动进度，真实观看仅 "
@@ -1450,9 +1463,11 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
                     # 切线路会重建播放器元素，重新定位并 kick
                     try:
                         page.wait_for_timeout(1200)
-                        frame2, el2 = find_video_element(page, timeout_s=8)
+                        remaining = limit_s - (time.monotonic() - start)
+                        frame2, el2 = find_video_element(page, timeout_s=min(8.0, max(0.0, remaining)))
                         if el2 is not None:
                             el, frame = el2, (frame2 or frame)
+                            last_ct = -1.0
                             _kick(el, rate, frame, log)
                     except Exception as exc:  # noqa: BLE001
                         log.debug(f"  切线路后重新定位播放器失败（忽略）: {str(exc)[:60]}")
@@ -1462,14 +1477,13 @@ def play_video(session, cfg, log, page, popup, tp, force_rate=None, keepalive=No
             elif err_frame is None and ct > 0.5:
                 line_attempt = 0
 
-        if elapsed > limit_s:
-            return "failed", f"播放超时（{vcfg.timeout_per_video_min} 分钟），进度 {ct:.0f}s"
-
         if int(elapsed) % 60 < poll and dur > 0:
             extra = f" · 已真实观看 {real_watch/60:.1f} 分钟" if require_real_watch else ""
             log.info(f"  进度 {ct:.0f}/{dur:.0f}s ({ct/dur*100:.0f}%)"
                      f" · 完成线 {completion:.0%} · 实际倍速 {actual_rate:g}x{extra}")
-        time.sleep(poll)
+        remaining = limit_s - (time.monotonic() - start)
+        if remaining > 0:
+            time.sleep(min(poll, remaining))
 
     # 给平台一点时间登记完成状态。
     # 实测：纯视频章节播完立刻切走，平台常判「仍显示 1 个未完成」；

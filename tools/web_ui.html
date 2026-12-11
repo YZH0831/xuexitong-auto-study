@@ -221,7 +221,7 @@ svg.ic{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.7;str
   <header class="top">
     <div class="logo"><svg><use href="#i-logo"/></svg></div>
     <div class="brand">
-      <h1>学习通自动化助手 <span class="ver" id="ver">v1.3.2</span></h1>
+      <h1>学习通自动化助手 <span class="ver" id="ver">v1.3.3</span></h1>
       <div class="sub">Chaoxing Auto Study · 本地控制台</div>
     </div>
     <div class="top-right">
@@ -394,6 +394,13 @@ async function api(path,opt){
   try{const r=await fetch(path,opt);return await r.json()}catch(e){return {__err:String(e)}}
 }
 function post(path,data){return api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data||{})})}
+async function pollApi(path){
+  const ctrl=new AbortController();
+  const timer=setTimeout(()=>ctrl.abort(),5000);
+  try{return await api(path,{signal:ctrl.signal})}
+  finally{clearTimeout(timer)}
+}
+let pollingStatus=false, pollingLogs=false, lastLogView=null;
 
 function setBusyUI(){
   const blocked=S.running;
@@ -410,18 +417,21 @@ function setBusyUI(){
   if(S.external&&!S.running)$('noticeText').textContent='检测到另一个刷课实例正在写入日志。为避免平台「多终端登录」互相顶号，从这里启动任务时会先二次确认；本页当前为只读监控。';
 }
 async function poll(){
-  const s=await api('/api/status');
-  if(s.__err){
+  if(pollingStatus)return;
+  pollingStatus=true;
+  const s=await pollApi('/api/status');
+  pollingStatus=false;
+  if(s.__err||s.error){
     $('statusText').textContent='服务未连接';$('statusPill').className='pill off';
     $('heroTitle').textContent='本地服务未启动';
-    $('heroDesc').textContent='请双击桌面 55.bat 启动控制台服务，然后刷新本页。';
+    $('heroDesc').textContent='请双击桌面的学习通自动化助手.bat 启动控制台，然后刷新本页。';
     $('notice').classList.add('show');
-    $('noticeText').textContent='当前为静态预览模式，按钮不可用。双击桌面 55.bat 后即可完整控制。';
+    $('noticeText').textContent='连接本地控制台后即可使用任务按钮。';
     document.querySelectorAll('[data-run]').forEach(b=>b.disabled=true);
     $('btnMain').disabled=true;return;
   }
   S.running=!!s.running;S.external=!!s.external;
-  $('ver').textContent='v'+(s.version||'1.3.2');
+  $('ver').textContent='v'+(s.version||'1.3.3');
   $('addr').textContent='127.0.0.1:'+(s.port||'');
   $('sTask').textContent=s.running?s.label:'—';
   $('sRun').textContent=s.running?'运行中':(s.external?'外部运行中':'空闲');
@@ -440,8 +450,13 @@ async function poll(){
   setBusyUI();
 }
 async function loadLogs(){
-  const d=await api('/api/logs?n=260');
-  if(d.__err||!d.lines)return;
+  if(pollingLogs)return;
+  pollingLogs=true;
+  const d=await pollApi('/api/logs?n=260');
+  pollingLogs=false;
+  if(!Array.isArray(d.lines))return;
+  if(lastLogView&&lastLogView.file===d.file&&lastLogView.filter===filter&&
+     lastLogView.lines.length===d.lines.length&&lastLogView.lines.every((line,i)=>line===d.lines[i]))return;
   const body=$('logBody');const atBottom=body.scrollHeight-body.scrollTop-body.clientHeight<60;
   const frag=document.createDocumentFragment();
   d.lines.forEach((raw,i)=>{
@@ -461,6 +476,7 @@ async function loadLogs(){
     row.appendChild(n);row.appendChild(c);frag.appendChild(row);
   });
   body.replaceChildren(frag);
+  lastLogView={file:d.file,filter,lines:d.lines};
   if(autoScroll||atBottom)body.scrollTop=body.scrollHeight;
   $('logHint').textContent=(d.lines.length||0)+' 行 · 每 1.5 秒刷新';
 }
@@ -655,6 +671,7 @@ async function doctor(){
 }
 async function editConfig(){
   const r=await api('/api/config');
+  if(!r.ok){toast(r.message||'无法读取配置','bad');return}
   const ta=document.createElement('textarea');ta.value=r.text||'';ta.spellcheck=false;
   const f=document.createDocumentFragment();
   f.appendChild(btn('取消',closeModal,'ghost'));

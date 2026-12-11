@@ -86,7 +86,7 @@ def check_config():
     try:
         from cxlab.config import Config, load_config
         cfg = Config(load_config(str(cfg_path)))
-    except Exception as exc:  # noqa: BLE001
+    except (Exception, SystemExit) as exc:  # noqa: BLE001
         add(BAD, "config.yaml 解析失败", f"{type(exc).__name__}: {exc}")
         return None
     add(OK, "config.yaml 解析通过", "")

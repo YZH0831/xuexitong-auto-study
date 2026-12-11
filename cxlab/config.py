@@ -203,13 +203,26 @@ class Config(dict):
         self[key] = value
 
 
-def _deep_merge(base, override):
+class ConfigError(ValueError):
+    """配置语法或结构无法用于运行。"""
+
+
+_OPTIONAL_SECTIONS = {
+    "course.deadline_overrides", "course.lesson_selection.per_course",
+    "quiz.llm", "quiz.tiku", "safety.local_repair",
+}
+
+
+def _deep_merge(base, override, prefix=""):
     result = copy.deepcopy(base)
-    for key, value in (override or {}).items():
-        if isinstance(value, dict) and isinstance(result.get(key), dict):
-            result[key] = _deep_merge(result[key], value)
-        else:
-            result[key] = value
+    for key, value in override.items():
+        if isinstance(result.get(key), dict):
+            section = f"{prefix}{key}"
+            if isinstance(value, dict):
+                value = _deep_merge(result[key], value, f"{section}.")
+            elif value or section not in _OPTIONAL_SECTIONS:
+                raise ConfigError(f"{section} 必须是 YAML 字典")
+        result[key] = value
     return result
 
 
@@ -225,24 +238,47 @@ def _resolve_relative(cfg, base):
             cfg["quiz"][key] = str((base / p).resolve())
 
 
-def load_config(path):
-    cfg_path = Path(path)
-    if not cfg_path.exists():
-        sys.exit(f"[配置错误] 配置文件不存在: {cfg_path.resolve()}")
-    user_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+def parse_config(text, *, allow_empty=True):
+    try:
+        user_cfg = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        location = f"（第 {mark.line + 1} 行，第 {mark.column + 1} 列）" if mark else ""
+        raise ConfigError(f"YAML 语法有误{location}") from exc
+    except RecursionError as exc:
+        raise ConfigError("YAML 配置嵌套层级过多") from exc
+    except (ValueError, OverflowError) as exc:
+        raise ConfigError("YAML 配置包含无效的数值或日期") from exc
+    if user_cfg is None and allow_empty:
+        user_cfg = {}
+    if not isinstance(user_cfg, dict):
+        raise ConfigError("配置顶层必须是 YAML 字典")
     cfg = Config(_deep_merge(DEFAULTS, user_cfg))
-    _resolve_relative(cfg, cfg_path.resolve().parent)
 
     # 基础校验
     method = cfg.account.login_method
     if method == "password" and (not cfg.account.phone or not cfg.account.password):
-        sys.exit("[配置错误] login_method=password 时必须填写 account.phone 和 account.password")
+        raise ConfigError("login_method=password 时必须填写 account.phone 和 account.password")
     if not cfg.course.name_contains and not cfg.course.url:
-        sys.exit("[配置错误] 请至少填写 course.name_contains（课程名关键词）或 course.url")
+        raise ConfigError("请至少填写 course.name_contains（课程名关键词）或 course.url")
     if method not in ("qr", "password"):
-        sys.exit(f"[配置错误] 不支持的登录方式: {method}")
+        raise ConfigError("account.login_method 必须是 qr 或 password")
     if cfg.course.scope not in ("chapters", "task_center", "both"):
-        sys.exit(f"[配置错误] 不支持的 scope: {cfg.course.scope}")
+        raise ConfigError("course.scope 必须是 chapters、task_center 或 both")
     if cfg.quiz.on_unknown not in ("pause", "skip", "submit_blank"):
-        sys.exit(f"[配置错误] 不支持的 quiz.on_unknown: {cfg.quiz.on_unknown}")
+        raise ConfigError("quiz.on_unknown 必须是 pause、skip 或 submit_blank")
     return cfg
+
+
+def load_config(path):
+    cfg_path = Path(path)
+    try:
+        cfg = parse_config(cfg_path.read_text(encoding="utf-8"))
+        _resolve_relative(cfg, cfg_path.resolve().parent)
+        return cfg
+    except FileNotFoundError:
+        sys.exit(f"[配置错误] 配置文件不存在: {cfg_path.resolve()}")
+    except UnicodeError:
+        sys.exit("[配置错误] 配置文件必须使用 UTF-8 编码")
+    except (OSError, ValueError) as exc:
+        sys.exit(f"[配置错误] {exc}")

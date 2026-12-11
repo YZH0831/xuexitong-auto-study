@@ -181,6 +181,13 @@ def main():
         got = page.evaluate("() => document.getElementById('result').textContent")
         check("答不出时不提交", (not ok) and got == "未提交", f"ok={ok} 页面={got}")
 
+        for unresolved in ("AB", "Cabinet"):
+            page.set_content(MOCK_HTML)
+            _QUIZ_ATTEMPTS.clear()
+            ok, detail = solve_video_quiz(page, log, lambda *a: (unresolved, 0.9, "mock"))
+            got = page.evaluate("() => document.getElementById('result').textContent")
+            check(f"无唯一选项时不提交：{unresolved}", not ok and got == "未提交", detail)
+
         # 5a) 纯 div 选项、点击后加 selected 类 → 可观测，正常选中并提交
         page.set_content(DIV_MARKED_HTML)
         _QUIZ_ATTEMPTS.clear()

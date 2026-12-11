@@ -103,7 +103,7 @@ class QuestionBank:
                 items = data.get("questions")
                 if isinstance(items, list):
                     for item in items:
-                        if self._add(item.get("stem", ""), item.get("answer", ""),
+                        if isinstance(item, dict) and self._add(item.get("stem", ""), item.get("answer", ""),
                                       item.get("type", ""), item.get("source") or default_source):
                             count += 1
                 else:
@@ -128,10 +128,15 @@ class QuestionBank:
             self.log.info(f"已加载题库 {path.name}: {count} 条")
 
     def _add(self, stem, answer, qtype="", source="online"):
-        key = _norm(stem)
-        if not key or answer in (None, ""):
+        if not isinstance(stem, str) or not isinstance(answer, (str, int, float, bool)):
             return False
-        new = {"answer": str(answer), "type": qtype or "", "source": source or "online"}
+        key = _norm(stem)
+        if not key or not str(answer).strip():
+            return False
+        new = {"answer": str(answer), "type": qtype if isinstance(qtype, str) else "",
+               "source": source if isinstance(source, str) and source else "online"}
+        if not _plausible(new):
+            return False
         entry = self.entries.get(key)
         if entry is None:
             self.entries[key] = new
@@ -217,13 +222,7 @@ class QuestionBank:
         else:
             entry.update(rec)
         self._purged.discard(key)
-        self._new_records.append({
-            "stem": stem[:300],
-            "answer": str(answer)[:300],
-            "type": qtype or "",
-            "source": source,
-            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-        })
+        self._new_records.append({**rec, "stem": stem, "ts": time.strftime("%Y-%m-%d %H:%M:%S")})
         self._dirty = True
 
     def forget(self, stem, only_unverified=True):
@@ -236,10 +235,11 @@ class QuestionBank:
         key = _norm(stem)
         if not key:
             return False
-        removed = False
         entry = self.entries.get(key)
-        if entry is not None and (not only_unverified
-                                  or entry.get("source", "online") not in TRUSTED):
+        if entry is not None and only_unverified and entry.get("source", "online") in TRUSTED:
+            return False
+        removed = False
+        if entry is not None:
             self.entries.pop(key, None)
             removed = True
         before = len(self._new_records)
@@ -261,8 +261,8 @@ class QuestionBank:
                 data = json.loads(self.pool_file.read_text(encoding="utf-8"))
                 if isinstance(data, list):
                     existing = data
-                elif isinstance(data, dict):
-                    existing = data.get("questions", [])
+                elif isinstance(data, dict) and isinstance(data.get("questions"), list):
+                    existing = data["questions"]
             except Exception:  # noqa: BLE001
                 existing = []
         # 合并 + 按题干去重（同一题保留可信度最高、其次最新的一条），
@@ -277,7 +277,8 @@ class QuestionBank:
             k = _norm(item.get("stem"))
             if not k or item.get("answer") in (None, ""):
                 continue
-            item.setdefault("source", "online")
+            if not isinstance(item.get("source"), str):
+                item["source"] = "online"
             old = merged.get(k)
             if old is None:
                 merged[k] = item
@@ -285,7 +286,7 @@ class QuestionBank:
             old_rank = RANK.get(old.get("source", "online"), 0)
             new_rank = RANK.get(item.get("source", "online"), 0)
             if new_rank > old_rank or (new_rank == old_rank
-                                       and str(item.get("ts") or "") > str(old.get("ts") or "")):
+                                       and str(item.get("ts") or "") >= str(old.get("ts") or "")):
                 merged[k] = item
         tmp_path = self.pool_file.with_suffix(self.pool_file.suffix + ".tmp")
         tmp_path.write_text(

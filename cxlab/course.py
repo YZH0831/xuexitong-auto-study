@@ -10,6 +10,7 @@ from datetime import date
 from pathlib import Path
 
 HOME_URL = "https://i.chaoxing.com/"
+COURSES_URL = "https://mooc1.chaoxing.com/visit/courses"
 
 
 STATUS_LABELS = {
@@ -650,20 +651,24 @@ def all_frames(page):
 
 
 JS_COURSE_CARDS = r"""
-() => {
+(html) => {
+  const doc = typeof html === 'string' ? new DOMParser().parseFromString(html, 'text/html') : document;
   const out = [];
-  document.querySelectorAll('li.course, [courseid][clazzid]').forEach((el) => {
-    const cid = el.getAttribute('courseid') || '';
-    const clz = el.getAttribute('clazzid') || '';
+  doc.querySelectorAll('li.course, [courseid][clazzid], li.courseItem').forEach((el) => {
+    const nameEl = el.querySelector('.course-name, .courseName');
+    const a = el.querySelector('a[href*="stucoursemiddle"]') || el.querySelector('a[href]');
+    const url = a ? (a.getAttribute('href') || '') : '';
+    const params = new URLSearchParams(url.split('?')[1] || '');
+    const cid = el.getAttribute('courseid') || params.get('courseid') || params.get('courseId') || '';
+    const clz = el.getAttribute('clazzid') || params.get('clazzid') || params.get('clazzId') || '';
     if (!cid || !clz) return;
-    const nameEl = el.querySelector('.course-name');
-    const a = el.querySelector('a[href]');
     out.push({
-      name: ((nameEl ? nameEl.innerText : el.innerText) || '').replace(/\s+/g, ' ').trim().slice(0, 60),
+      name: ((nameEl ? (nameEl.getAttribute('title') || nameEl.innerText) : el.innerText) || '')
+        .replace(/\s+/g, ' ').trim().slice(0, 60),
       course_id: cid,
       clazzid: clz,
       text: (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 200),
-      url: a ? (a.getAttribute('href') || '') : '',
+      url,
       personid: el.getAttribute('personid') || ''
     });
   });
@@ -692,37 +697,48 @@ def _all_docs(page):
     return docs
 
 
-def _collect_courses(page):
-    """跨页面 / 跨 frame 采集课程卡片（单次 JS/帧）。
-
-    返回 [{name,url,course_id,clazzid,cpi,text}]；text 保留卡片原文，
-    用于解析「开课时间：…～…」等状态信息。
-    """
+def _normalize_course_cards(cards, base_url):
     items = []
     seen = set()
+    for card in cards:
+        key = (card["course_id"], card["clazzid"])
+        if key in seen:
+            continue
+        seen.add(key)
+        href = card.get("url") or ""
+        url = urllib.parse.urljoin(base_url, href) if href else ""
+        cpi = re.search(r"cpi=(\d+)", url)
+        items.append({
+            "name": (card.get("name") or "").strip(), "url": url,
+            "course_id": key[0], "clazzid": key[1],
+            "cpi": cpi.group(1) if cpi else (card.get("personid") or ""),
+            "text": card.get("text") or "",
+        })
+    return items
+
+
+def _collect_courses(page):
+    """跨页面 / 跨 frame 采集课程卡片（单次 JS/帧）。"""
+    cards = []
     for frame in _all_docs(page):
         try:
-            cards = frame.evaluate(JS_COURSE_CARDS) or []
+            cards.extend(frame.evaluate(JS_COURSE_CARDS) or [])
         except Exception:  # noqa: BLE001
             continue
-        for c in cards:
-            key = (c.get("course_id"), c.get("clazzid"))
-            if key in seen:
-                continue
-            seen.add(key)
-            url = c.get("url") or ""
-            if url:
-                url = urllib.parse.urljoin(HOME_URL, url)
-            m = re.search(r"cpi=(\d+)", url or "")
-            items.append({
-                "name": (c.get("name") or "").strip(),
-                "url": url,
-                "course_id": c.get("course_id") or "",
-                "clazzid": c.get("clazzid") or "",
-                "cpi": (m.group(1) if m else (c.get("personid") or "")),
-                "text": c.get("text") or "",
-            })
-    return items
+    return _normalize_course_cards(cards, HOME_URL)
+
+
+def _courses_from_list_page(session, log):
+    """学习空间卡住时，用同一登录会话读取平台的独立课程列表页。"""
+    try:
+        response = session.context.request.get(COURSES_URL, timeout=10000)
+        if not response.ok or urllib.parse.urlsplit(response.url).hostname != "mooc1.chaoxing.com":
+            return []
+        cards = session.page.evaluate(JS_COURSE_CARDS, response.text()) or []
+        return _normalize_course_cards(cards, response.url)
+    except Exception as exc:  # noqa: BLE001
+        log.debug(f"独立课程列表暂不可用: {type(exc).__name__}")
+        return []
 
 
 def _scroll_all(page):
@@ -808,6 +824,10 @@ def list_courses(session, cfg, log, wait_s=25):
         page.goto(HOME_URL, wait_until="domcontentloaded", timeout=int(cfg.login.nav_timeout_ms))
     except Exception as exc:  # noqa: BLE001
         log.warning(f"打开学习空间失败: {str(exc)[:80]}")
+        direct = _courses_from_list_page(session, log)
+        if direct:
+            log.info(f"已从独立课程列表读取 {len(direct)} 门课")
+            return dedup_courses(direct, log)
     cards = _wait_cards(page, wait_s)
     if not cards:
         # 点一下「课程」标签再等
@@ -819,7 +839,7 @@ def list_courses(session, cfg, log, wait_s=25):
         except Exception:  # noqa: BLE001
             pass
         cards = _wait_cards(page, 15)
-    cards = dedup_courses(cards, log)
+    cards = dedup_courses(cards or _courses_from_list_page(session, log), log)
     log.info(f"课程卡片采集完成：共 {len(cards)} 门（含新加课程）")
     return cards
 
@@ -1758,13 +1778,42 @@ def discover_task_points(page, log):
 
 
 # ---------------- 平台状态核验 ----------------
+def _job_counts(value):
+    if not isinstance(value, dict):
+        return None
+    counts = []
+    for key in ("totalcount", "finishcount", "unfinishcount"):
+        count = value.get(key)
+        if isinstance(count, str) and re.fullmatch(r"[0-9]{1,10}", count.strip()):
+            count = int(count)
+        elif count is not None and (type(count) is not int or count < 0):
+            return None
+        counts.append(count)
+    total, finish, unfinish = counts
+    if unfinish and (total is None or total == 0) and finish in (None, 0):
+        return {"total": unfinish, "finish": 0, "unfinish": unfinish}
+    if counts.count(None) > 1:
+        return None
+    if total is None:
+        total = finish + unfinish
+    elif finish is None:
+        finish = total - unfinish
+    elif unfinish is None:
+        unfinish = total - finish
+    if finish < 0 or unfinish < 0 or total != finish + unfinish:
+        return None
+    return {"total": total, "finish": finish, "unfinish": unfinish}
+
+
 def chapter_status(session, course, chapter_ids, log):
     """调用平台接口查询章节任务点完成情况（权威状态）。"""
     if not (course.course_id and course.clazzid and course.cpi) or not chapter_ids:
         return {}
+    nodes = [str(chapter_id) for chapter_id in chapter_ids]
+    requested = set(nodes)
     payload = {
         "view": "json",
-        "nodes": ",".join(str(c) for c in chapter_ids),
+        "nodes": ",".join(nodes),
         "clazzid": course.clazzid,
         "time": str(int(time.time() * 1000)),
         "userid": course.userid or "",
@@ -1779,22 +1828,18 @@ def chapter_status(session, course, chapter_ids, log):
                 form=payload,
                 timeout=20000,
             )
+            if not resp.ok:
+                continue
             data = resp.json()
         except Exception as exc:  # noqa: BLE001
-            log.debug(f"状态接口请求失败(userid={userid}): {exc}")
+            log.debug(f"状态接口请求失败: {type(exc).__name__}")
             continue
         if not isinstance(data, dict) or not data:
             continue
         result = {}
         for key, value in data.items():
-            if not isinstance(value, dict):
-                continue
-            total = int(value.get("totalcount", 0) or 0)
-            finish = int(value.get("finishcount", 0) or 0)
-            unfinish = int(value.get("unfinishcount", 0) or 0)
-            if unfinish and not total:
-                total = unfinish
-            result[str(key)] = {"total": total, "finish": finish, "unfinish": unfinish}
+            if str(key) in requested and (counts := _job_counts(value)) is not None:
+                result[str(key)] = counts
         if result:
             return result
     log.warning("未能通过接口获取章节状态（将改用页面上的完成标记判断）")

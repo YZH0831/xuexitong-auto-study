@@ -349,3 +349,11 @@ def test_homework_click_is_not_confirmation(app, monkeypatch):
     homework.run_homework(session, app.cfg, app.log, Mock(), report)
     assert page.query_selector.return_value.click.called
     assert report.rows[-1]["status"] == "manual" and "未确认" in report.rows[-1]["note"]
+
+
+def test_browser_launch_abort_retains_nonzero_outcome(app, monkeypatch, caplog):
+    monkeypatch.setattr(runner, "BrowserSession", Mock(side_effect=SystemExit("fixture launch")))
+    with caplog.at_level(logging.INFO, logger="audit"), pytest.raises(SystemExit, match="fixture launch"):
+        app.run()
+    assert app.exit_code == 1
+    assert "exit_code=1 outcome=failed" in caplog.text

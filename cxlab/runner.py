@@ -270,6 +270,10 @@ class Runner:
                         self.session.page.wait_for_timeout(2000)
                     except Exception:  # noqa: BLE001
                         pass
+        except SystemExit as exc:
+            # Preserve the CLI's original startup diagnostic and its real exit status.
+            self.exit_code = exc.code if isinstance(exc.code, int) else int(exc.code is not None)
+            raise
         except KeyboardInterrupt:
             self.exit_code = 130
             log.warning("用户中断运行")

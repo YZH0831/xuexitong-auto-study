@@ -1,4 +1,5 @@
 """Same-directory replacement and bounded, cross-process update locks."""
+import os
 import tempfile
 import time
 from contextlib import contextmanager
@@ -13,7 +14,7 @@ def atomic_text(path: Path, text: str):
         temp = Path(handle.name)
     try:
         temp.write_text(text, encoding="utf-8", newline="")
-        temp.replace(path)
+        os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
 

@@ -250,6 +250,8 @@ def test_gui_without_yaml_scrubs_or_refuses_ambiguous_syntax(monkeypatch):
     assert "MARK" not in scrub_backup('quiz:\n  api_key: "MARK" # note\n')
     with pytest.raises(ValueError):
         scrub_backup("quiz: {api_key: MARK}")
+    with pytest.raises(ValueError):
+        scrub_backup("token: first\n  continuation")
 
 
 def test_backup_failure_prevents_main_write(tmp_path):

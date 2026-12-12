@@ -15,7 +15,12 @@ def _simple_yaml(text):
     # The Tk frontends can run in a system Python without PyYAML. Only accept
     # unambiguous single-line fields there. Never fall back to a raw copy.
     output = []
+    pending_indent = None
     for line in text.splitlines(keepends=True):
+        if pending_indent is not None and line.strip() and not line.lstrip().startswith("#"):
+            if len(line) - len(line.lstrip()) > pending_indent:
+                raise ValueError(_ERROR)
+            pending_indent = None
         if not _FIELD.search(line) or line.lstrip().startswith("#"):
             output.append(line)
             continue
@@ -25,6 +30,7 @@ def _simple_yaml(text):
         )
         if not match or match[2].lower() not in _FIELDS:
             raise ValueError(_ERROR)
+        pending_indent = match.start(2)
         value = match[3].strip("'\"")
         output.append(line if _protected(match[2].lower(), value) else match[1] + '""' + match[4])
     return "".join(output)

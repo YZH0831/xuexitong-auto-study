@@ -117,6 +117,8 @@ def main():
         txt = read_tail(lg)
         done, total = progress_of(lg)
         interrupted = any(k in txt for k in INTERRUPT_MARKS)
+        end = re.findall(r"运行结束 exit_code=(-?\d+) outcome=([a-z_]+)\s*$", txt, re.M)
+        outcome = end[-1][1] if end and int(end[-1][0]) == code else ""
         finished = "运行结束" in txt
 
         log(f"主程序退出 code={code} | 进度 {done}/{total} | 中断特征={interrupted} | 正常结束={finished}")
@@ -125,9 +127,9 @@ def main():
             popup("【运行异常】主程序退出", f"退出码 {code}，请查看本轮日志。")
             return code
         if code == 0 and finished and not interrupted:
-            if "outcome=cancelled" in txt or "outcome=preview" in txt:
+            if outcome in ("cancelled", "preview"):
                 log("本轮取消或仅预览，守护退出")
-            elif ("outcome=finished" in txt and total > 0 and done == total):
+            elif outcome == "finished" and total > 0 and done == total:
                 popup("【任务完成】平台进度已满", f"平台进度：{done}/{total}", MB_ICONINFO)
             else:
                 popup("【运行结束】请核对报告", "当前日志无法确认全部完成，请查看本轮报告。")

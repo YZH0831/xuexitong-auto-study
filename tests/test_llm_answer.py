@@ -5,10 +5,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-# 本地用 config.yaml（含真实 Key），CI 里没有该文件 → 回退到示例配置
-CFG_PATH = ROOT / "config.yaml"
-if not CFG_PATH.exists():
-    CFG_PATH = ROOT / "config.example.yaml"
+CFG_PATH = ROOT / "config.example.yaml"
 sys.path.insert(0, str(ROOT))
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
 log = logging.getLogger("test")
@@ -57,7 +54,9 @@ print("[4] 多选题字母归一化 OK")
 
 # 5) 多选题只给 1 项 → 降置信
 oa = make(); oa._chat = lambda p: '{"answer":"A","confidence":0.9}'
+oa._request_chat = lambda *a, **k: ("", "fixture unavailable")
 ans, conf, reason = oa.solve("多选", OPTS, "multi")
+assert oa.rechecks == 1
 assert ans == "A" and conf <= 0.4 and "漏选" in reason, (ans, conf, reason)
 print("[5] 多选题少选 → 降置信并提示 OK")
 
@@ -90,8 +89,13 @@ assert ok is False and "上限" in why, (ok, why)
 print("[9] 调用上限生效 OK")
 
 # 10) 真实 _chat 会计数（不打网络，只验证计数与报错路径）
-oa = make(base_url="http://127.0.0.1:9/v1", timeout_s=3)
-ans, conf, why = oa.solve("x", OPTS, "single")
+from unittest.mock import patch
+from urllib.error import URLError
+
+oa = make(base_url="https://model.invalid/v1", timeout_s=3)
+with patch("urllib.request.urlopen", side_effect=URLError("fixture unavailable")) as request:
+    ans, conf, why = oa.solve("x", OPTS, "single")
+    assert request.called
 assert ans is None and oa.calls >= 1, (ans, oa.calls, why)
 print(f"[10] 网络失败时计数且不误答 OK（calls={oa.calls}）")
 

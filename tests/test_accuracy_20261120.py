@@ -16,7 +16,7 @@ from cxlab.config import Config, load_config  # noqa: E402
 from cxlab.llm_answer import LLMAnswer  # noqa: E402
 from cxlab.online_answer import same_answer  # noqa: E402
 
-CFG_PATH = ROOT / ("config.yaml" if (ROOT / "config.yaml").exists() else "config.example.yaml")
+CFG_PATH = ROOT / "config.example.yaml"
 results = []
 
 
@@ -33,6 +33,8 @@ def make_llm(raw):
     llm.update(enabled=True, api_key="sk-test")
     solver = LLMAnswer(cfg, log)
     solver._chat = lambda p: raw
+    # Low confidence also calls _request_chat directly for independent review.
+    solver._request_chat = lambda *a, **k: ("", "fixture unavailable")
     return solver
 
 
@@ -61,7 +63,7 @@ case("复核等价判断（文本=字母）", same_answer("坑穴或密闭场所
 case("复核等价判断（字母序无关）", same_answer("BD", "DB", OPTS), True)
 case("复核等价判断（真冲突）", same_answer("A", "C", OPTS), False)
 
-# 5) 配置默认含 verify_below 字段，且示例/本机配置值合法
+# 5) 配置默认含 verify_below 字段，且示例配置值合法
 cfg = Config(load_config(str(CFG_PATH)))
 case("verify_below 已配置", isinstance(cfg.quiz.llm.get("verify_below"), (int, float)), True)
 case("min_confidence 合法区间", 0 < cfg.quiz.llm.get("min_confidence", 0) < 1, True)

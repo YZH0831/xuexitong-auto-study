@@ -7,10 +7,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-# 本地用 config.yaml（含真实 Key），CI 里没有该文件 → 回退到示例配置
-CFG_PATH = ROOT / "config.yaml"
-if not CFG_PATH.exists():
-    CFG_PATH = ROOT / "config.example.yaml"
+CFG_PATH = ROOT / "config.example.yaml"
 sys.path.insert(0, str(ROOT))
 
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
@@ -109,7 +106,7 @@ print("[2b] 多选题选全 OK（字母型 / 多片段文本型 / 英文防误�
 
 # ---------------- 3) 题库防污染 ----------------
 tmp = Path(tempfile.mkdtemp())
-bank = QuestionBank(str(ROOT / "data/answers.json"), str(tmp / "p.json"), log)
+bank = QuestionBank(str(tmp / "answers.json"), str(tmp / "p.json"), log)
 bank.record("某道题", "B", "single", source="online")
 assert bank.lookup("某道题")["verified"] is False
 bank.record("某道题", "A", "single", source="quiz_result")
@@ -124,7 +121,7 @@ cfg["safety"]["retry_rounds"] = 2
 args = argparse.Namespace(select="", pick=False, list_courses=False, dry_run=False,
                           only="quiz", headless=True, course="", config="config.yaml")
 runner = Runner(cfg, log, args)
-runner.report = Report("某测试课", ROOT / "output", log)
+runner.report = Report(Path(tempfile.mkdtemp(dir=tmp)), "某测试课", log)
 runner.session = type("S", (), {"probe_session": lambda self, *a, **k: "ok", "page": None})()
 runner.course = type("C", (), {"name": "某测试课", "course_id": "1", "clazzid": "2", "cpi": "3"})()
 runner.humanizer = type("H", (), {"scroll": lambda self, p=None: None,
@@ -163,7 +160,7 @@ cfg_gate = Config(load_config(str(CFG_PATH)))
 args_gate = argparse.Namespace(select="", pick=False, list_courses=False, dry_run=False,
                                only="", headless=True, course="", config="config.yaml")
 runner_gate = Runner(cfg_gate, log, args_gate)
-runner_gate.report = Report("某测试课", ROOT / "output", log)
+runner_gate.report = Report(Path(tempfile.mkdtemp(dir=tmp)), "某测试课", log)
 runner_gate.session = type("S", (), {"probe_session": lambda self, *a, **k: "ok", "page": None})()
 runner_gate.course = type("C", (), {"name": "某测试课", "course_id": "1", "clazzid": "2", "cpi": "3"})()
 runner_gate.humanizer = type("H", (), {"scroll": lambda self, p=None: None,
@@ -211,7 +208,7 @@ cfg_ph = Config(load_config(str(CFG_PATH)))
 args_ph = argparse.Namespace(select="", pick=False, list_courses=False, dry_run=False,
                              only="", headless=True, course="", config="config.yaml")
 runner_ph = Runner(cfg_ph, log, args_ph)
-runner_ph.report = Report("某测试课", ROOT / "output", log)
+runner_ph.report = Report(Path(tempfile.mkdtemp(dir=tmp)), "某测试课", log)
 runner_ph.session = type("S", (), {"probe_session": lambda self, *a, **k: "ok", "page": None})()
 runner_ph.course = type("C", (), {"name": "某测试课", "course_id": "1", "clazzid": "2", "cpi": "3"})()
 runner_ph.humanizer = type("H", (), {"scroll": lambda self, p=None: None,
@@ -240,7 +237,7 @@ cfg_lk = Config(load_config(str(CFG_PATH)))
 args_lk = argparse.Namespace(select="", pick=False, list_courses=False, dry_run=False,
                              only="", headless=True, course="", config="config.yaml")
 runner_lk = Runner(cfg_lk, log, args_lk)
-runner_lk.report = Report("某测试课", ROOT / "output", log)
+runner_lk.report = Report(Path(tempfile.mkdtemp(dir=tmp)), "某测试课", log)
 runner_lk.session = type("S", (), {"probe_session": lambda self, *a, **k: "ok", "page": None})()
 runner_lk.course = type("C", (), {"name": "某测试课", "course_id": "1", "clazzid": "2", "cpi": "3"})()
 runner_lk.humanizer = type("H", (), {"scroll": lambda self, p=None: None,
@@ -286,7 +283,7 @@ cfg_go = Config(load_config(str(CFG_PATH)))
 args_go = argparse.Namespace(select="", pick=False, list_courses=False, dry_run=False,
                              only="", headless=True, course="", config="config.yaml")
 runner_go = Runner(cfg_go, log, args_go)
-runner_go.report = Report("某测试课", ROOT / "output", log)
+runner_go.report = Report(Path(tempfile.mkdtemp(dir=tmp)), "某测试课", log)
 runner_go.session = type("S", (), {"probe_session": lambda self, *a, **k: "ok", "page": None})()
 runner_go.course = type("C", (), {"name": "某测试课", "course_id": "1", "clazzid": "2", "cpi": "3"})()
 runner_go.humanizer = type("H", (), {"scroll": lambda self, p=None: None,
@@ -318,7 +315,7 @@ cfg_z = Config(load_config(str(CFG_PATH)))
 args_z = argparse.Namespace(select="", pick=False, list_courses=False, dry_run=False,
                             only="", headless=True, course="", config="config.yaml")
 runner_z = Runner(cfg_z, log, args_z)
-runner_z.report = Report("某测试课", ROOT / "output", log)
+runner_z.report = Report(Path(tempfile.mkdtemp(dir=tmp)), "某测试课", log)
 runner_z._last_locked = False
 runner_z._open_chapter = lambda ch, need_cards=True: (None, None)
 runner_z._scroll_to_bottom_for_next = lambda page: None
@@ -334,7 +331,7 @@ cfg_block = Config(load_config(str(CFG_PATH)))
 args_block = argparse.Namespace(select="", pick=False, list_courses=False, dry_run=False,
                                 only="", headless=True, course="", config="config.yaml")
 runner_block = Runner(cfg_block, log, args_block)
-runner_block.report = Report("某测试课", ROOT / "output", log)
+runner_block.report = Report(Path(tempfile.mkdtemp(dir=tmp)), "某测试课", log)
 runner_block.session = type("S", (), {"probe_session": lambda self, *a, **k: "ok", "page": None})()
 runner_block.course = type("C", (), {"name": "某测试课", "course_id": "1", "clazzid": "2", "cpi": "3"})()
 runner_block.humanizer = type("H", (), {"scroll": lambda self, p=None: None,
@@ -360,4 +357,9 @@ assert block_calls == {"n": 1}, f"提交被拦截后不应自动重试，实际�
 assert runner_block.failed_chapters and runner_block.failed_chapters[0].id == "blocked"
 print("[5c] 防重复提交 OK（平台拦截后本 run 不再自动重提，结尾仍明确列出待人工）")
 
+# 断言实际快照可读，避免仅凭未抛异常判断保存成功。
+import json
+snapshot = json.loads(runner_gate.report.progress_path.read_text(encoding="utf-8"))
+assert snapshot["course"] == "某测试课"
+assert snapshot["rows"] and snapshot["rows"] == runner_gate.report.rows
 print("\n[OK] 判断题 / 重试 / 题库防污染 测试全部通过")

@@ -1,0 +1,6 @@
+[run]
+branch = True
+parallel = True
+include =
+    */cxlab/*.py
+    */tools/*.py

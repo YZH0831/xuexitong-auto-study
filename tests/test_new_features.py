@@ -3,17 +3,13 @@
 import argparse
 import json
 import logging
-import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-# 本地用 config.yaml（含真实 Key），CI 里没有该文件 → 回退到示例配置
-CFG_PATH = ROOT / "config.yaml"
-if not CFG_PATH.exists():
-    CFG_PATH = ROOT / "config.example.yaml"
+CFG_PATH = ROOT / "config.example.yaml"
 sys.path.insert(0, str(ROOT))
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -819,12 +815,20 @@ print("[16] 多任务卡 OK（橙色3 → 依次处理3个任务卡，不会重�
 # ---------------- 17) WorkBuddy CLI 路径 + 多终端登录保护 ----------------
 from cxlab.browser import BrowserSession  # noqa: E402
 
-node17, cli17 = local_repair_mod._workbuddy_cli()
-if node17 and cli17:
-    assert cli17.name == "codebuddy-lite-wb.mjs", cli17
-    ver17 = subprocess.run([str(node17), str(cli17), "--version"],
-                           capture_output=True, text=True, timeout=20)
-    assert "2." in (ver17.stdout + ver17.stderr), ver17.stderr[-200:]
+# 用临时文件验证 CLI 选择，无需执行本机助手。
+from unittest.mock import patch
+import os
+
+with tempfile.TemporaryDirectory() as td:
+    node_file = Path(td) / "node.exe"
+    cli_file = Path(td) / "app.asar.unpacked/cli/dist/codebuddy-lite-wb.mjs"
+    cli_file.parent.mkdir(parents=True)
+    node_file.touch()
+    cli_file.touch()
+    with patch.dict(os.environ, WORKBUDDY_RESOURCES_PATH=td, CODEBUDDY_NODE_BIN=str(node_file)):
+        node17, cli17 = local_repair_mod._workbuddy_cli()
+        assert (node17, cli17) == (node_file, cli_file)
+
 
 class _Dialog17:
     type = "alert"

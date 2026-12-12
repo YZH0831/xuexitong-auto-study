@@ -15,10 +15,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-# 本地用 config.yaml（含真实 Key），CI 里没有该文件 → 回退到示例配置
-CFG_PATH = ROOT / "config.yaml"
-if not CFG_PATH.exists():
-    CFG_PATH = ROOT / "config.example.yaml"
+CFG_PATH = ROOT / "config.example.yaml"
 sys.path.insert(0, str(ROOT))
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 log = logging.getLogger("t")

@@ -1,21 +1,12 @@
 # -*- coding: utf-8 -*-
-"""掉线自愈功能测试：会话探测分类、断网退避、掉线自动重登录与续跑。
-
-包含两类：
-  A 真机探测（需要已保存登录态）：正常会话 → 'ok'；不可达地址 → 'offline'
-  B 逻辑测试（用替身，不联网）：掉线 → 触发重登录 → 清理缓存 → 重进课程续跑；
-    重登录频率上限 → 冷却；断网退避序列 → 恢复后继续
-"""
+"""离线会话恢复场景。探测分类另见 test_channels.py。"""
 import argparse
 import logging
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-# 本地用 config.yaml（含真实 Key），CI 里没有该文件 → 回退到示例配置
-CFG_PATH = ROOT / "config.yaml"
-if not CFG_PATH.exists():
-    CFG_PATH = ROOT / "config.example.yaml"
+CFG_PATH = ROOT / "config.example.yaml"
 sys.path.insert(0, str(ROOT))
 
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
@@ -46,23 +37,6 @@ class FakeSession:
         self.calls += 1
         return self.script.pop(0) if self.script else "ok"
 
-
-# ---------------- A) 真机探测分类 ----------------
-try:
-    from cxlab.browser import BrowserSession
-    cfg0 = Config(load_config(str(CFG_PATH)))
-    cfg0["browser"]["headless"] = True
-    sess = BrowserSession(cfg0, log)
-    ok_state = sess.probe_session()
-    print(f"[A1] 真机会话探测 → {ok_state}")
-    bad_state = sess.probe_session(url="http://no-such-host-abcxyz.invalid/x", timeout_ms=8000)
-    print(f"[A2] 不可达地址探测 → {bad_state}")
-    assert ok_state in ("ok", "logged_out"), f"探测结果异常: {ok_state}"
-    assert bad_state == "offline", f"断网应判为 offline，实际 {bad_state}"
-    sess.close()
-    print("     → 探测分类正确（正常 / 断网可区分）")
-except Exception as exc:  # noqa: BLE001
-    print(f"[A] 真机探测跳过（{str(exc)[:70]}）")
 
 # ---------------- B1) 掉线 → 自动重登录 → 续跑 ----------------
 runner, cfg = make_runner(auto_relogin=True, check_interval_s=0)

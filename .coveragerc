@@ -1,0 +1,9 @@
+[run]
+branch = True
+source = cxlab,tools,main
+parallel = True
+relative_files = True
+
+[report]
+precision = 1
+show_missing = False

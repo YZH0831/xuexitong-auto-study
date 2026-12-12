@@ -61,7 +61,7 @@ def main():
     check("备份里没有任何 sk- 明文", not re.search(r"sk-[0-9A-Za-z]{12,}", bak_text))
     check("备份仍是合法配置且注释保留", "旧注释要保留" in bak_text and "quiz:" in bak_text)
     new_val = sku.parse_llm(cfg.read_text(encoding="utf-8")).get("api_key") or ""
-    check("主文件新 Key 已是密文", secret.is_encrypted(new_val), f"({new_val[:10]}…)")
+    check("主文件新 Key 已是密文", secret.is_encrypted(new_val))
     check("密文可解回原文", secret.decrypt(new_val) == "sk-new00000000000000000000000")
     check("主文件没有新 Key 的明文", "sk-new00000000000000000000000" not in cfg.read_text(encoding="utf-8"))
 
@@ -70,7 +70,7 @@ def main():
     sku.save_config({"api_key": "sk-abc0000000000000000000000"}, config_path=cfg2)   # 变成密文
     sku.save_config({"model": "m2"}, config_path=cfg2)                              # 再保存一次
     bak2_val = sku.parse_llm(bak2.read_text(encoding="utf-8")).get("api_key") or ""
-    check("密文原样留在备份里", secret.is_encrypted(bak2_val), f"({bak2_val[:10]}…)")
+    check("密文原样留在备份里", secret.is_encrypted(bak2_val))
     check("备份密文可解回", secret.decrypt(bak2_val) == "sk-abc0000000000000000000000")
 
     # 3) 清空 Key → 备份里也不该残留之前的明文

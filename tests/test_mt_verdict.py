@@ -11,9 +11,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CFG = ROOT / "config.yaml"
-if not CFG.exists():
-    CFG = ROOT / "config.example.yaml"
+CFG = ROOT / "config.example.yaml"
 sys.path.insert(0, str(ROOT))
 
 logging.basicConfig(level=logging.WARNING)

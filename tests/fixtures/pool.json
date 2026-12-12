@@ -1,0 +1,6 @@
+[
+  {"stem":"fixture alpha","type":"single","answer":"A","source":"online"},
+  {"stem":"fixture beta","type":"single","answer":"B","source":"online"},
+  {"stem":"fixture gamma","type":"single","answer":"B","source":"quiz_result"},
+  {"stem":"fixture delta","type":"judge","answer":"AC","source":"online"}
+]

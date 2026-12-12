@@ -15,6 +15,7 @@ from . import video as video_mod
 from .answers import QuestionBank
 from .browser import BrowserSession
 from .humanize import Humanizer
+from .logutil import mask_text
 from .online_answer import OnlineAnswer
 from .popups import PopupGuard, RiskControlStop
 from .report import Report
@@ -1832,7 +1833,7 @@ class Runner:
         index = getattr(self, "_course_index", 0)
         self._chapter_results[index, str(ch.id)] = {
             "course_index": index, "id": str(ch.id), "title": ch.title,
-            "status": status, "note": note,
+            "status": status, "note": mask_text(note or ""),
         }
         results = self._chapter_results.values()
         self.done_this_run = [r["title"] for r in results if r["status"] == "done"]

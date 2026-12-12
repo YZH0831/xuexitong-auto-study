@@ -242,43 +242,22 @@ def _unprotect(value):
         return ""
 
 
-def _scrub_backup(text):
-    """备份文件里不留明文 Key。
-
-    备份是给「配置写坏了」兜底的，不需要带着密钥；而 config.yaml.bak 被密钥扫描器
-    刻意跳过（tools/check_secrets.py 的 SKIP_FILES），明文落在这里没人会发现。
-    实测踩坑（2026-12-10）：明文 Key 做加密迁移时，旧明文正好被备份进了 .bak，
-    主文件已是密文、扫描器也报通过，明文却一直躺在旁边。
-    """
-    try:
-        cur = (parse_llm(text).get("api_key") or "").strip()
-    except Exception:  # noqa: BLE001
-        return text
-    if not cur:
-        return text
-    try:
-        encrypted = _secret_mod().is_encrypted(cur)
-    except Exception:  # noqa: BLE001
-        encrypted = False
-    if encrypted:
-        return text
-    try:
-        return patch_config_text(text, {"api_key": ""})[0]
-    except Exception:  # noqa: BLE001
-        return text
-
-
 def save_config(updates, config_path=None):
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from cxlab.backup import scrub_backup
+    from cxlab.persistence import atomic_text, locked_update
     path = Path(config_path or target_config())
-    text = path.read_text(encoding="utf-8")
-    updates = dict(updates)
-    if "api_key" in updates:
-        # 落盘前加密：config.yaml 里只留 dpapi:<base64>，不再是明文
-        updates["api_key"] = _protect(updates["api_key"])
-    new_text, added = patch_config_text(text, updates)
-    backup = path.with_name(path.name + ".bak")
-    backup.write_text(_scrub_backup(text), encoding="utf-8")
-    path.write_text(new_text, encoding="utf-8")
+    with locked_update(path):
+        text = path.read_text(encoding="utf-8")
+        updates = dict(updates)
+        if "api_key" in updates:
+            # 落盘前加密：config.yaml 里只留 dpapi:<base64>，不再是明文
+            updates["api_key"] = _protect(updates["api_key"])
+        new_text, added = patch_config_text(text, updates)
+        backup = path.with_name(path.name + ".bak")
+        atomic_text(backup, scrub_backup(text))
+        atomic_text(path, new_text)
     return backup, added
 
 

@@ -13,7 +13,7 @@ from offline import ROOT, TESTS
 
 
 ENTRY = {
-    "cxlab/__init__.py", "cxlab/run_activity.py", "cxlab/version.py", "main.py", "VERSION",
+    "cxlab/backup.py", "cxlab/persistence.py", "cxlab/__init__.py", "cxlab/run_activity.py", "cxlab/version.py", "main.py", "VERSION",
     "config.example.yaml", "requirements.txt", "tools/web_ui.py", "tools/web_ui.html",
     "tools/windows_console_window.py", "tools/create_desktop_shortcut.py", "setup.bat",
     "start.bat", "webui.bat", "data/font_map_table.json", "tools/check_secrets.py",
@@ -96,7 +96,6 @@ def test_missing_console_entry(package_root, entry):
     require(rc != 0, f"builder accepted missing {entry}")
 
 
-@known("F09", "web backup must be ignored")
 def test_web_backup_ignored(package_root):
     rc = run(package_root, "git", "check-ignore", "--no-index", "config.yaml.webbak",
              expected=None)
@@ -110,7 +109,6 @@ def test_plain_backup_is_detected(package_root):
 
 
 @pytest.mark.parametrize("name", ["index.txt", "中文.txt"])
-@known("F10", "staged scan must inspect actual staged content and all paths")
 def test_staged_sensitive_field(package_root, name):
     path = package_root / name
     path.write_text("password: synthetic-fixture\n", encoding="utf-8")
@@ -121,3 +119,23 @@ def test_staged_sensitive_field(package_root, name):
     rc = run(package_root, sys.executable, "tools/check_secrets.py", "--staged", expected=None)
     assert rc in (0, 1)
     require(rc == 1, "sensitive staged fixture passed")
+
+
+def test_web_backup_scan_and_staged_inverse(package_root):
+    path = package_root / "config.yaml.webbak"
+    path.write_text("api_key: synthetic\n", encoding="utf-8")
+    run(package_root, sys.executable, "tools/check_secrets.py", expected=1)
+    path.unlink()
+    name = "a file.txt"
+    path = package_root / name
+    path.write_text("clean\n", encoding="utf8")
+    run(package_root, "git", "add", "--", name)
+    path.write_text("password: synthetic-fixture\n", encoding="utf-8")
+    run(package_root, sys.executable, "tools/check_secrets.py", "--staged")
+
+
+def test_staged_private_file_is_rejected(package_root):
+    name = "data/answers.json"
+    (package_root / name).write_text("[]", encoding="utf-8")
+    run(package_root, "git", "add", "-f", "--", name)
+    run(package_root, sys.executable, "tools/check_secrets.py", "--staged", expected=1)

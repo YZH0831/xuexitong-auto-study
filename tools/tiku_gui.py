@@ -113,10 +113,15 @@ def patch_tiku(text, enabled, providers):
 
 def save_tiku(enabled, providers, path=None):
     path = Path(path or target_config())
-    text = path.read_text(encoding="utf-8")
-    new = patch_tiku(text, enabled, providers)
-    (path.with_name(path.name + ".bak")).write_text(text, encoding="utf-8")
-    path.write_text(new, encoding="utf-8")
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from cxlab.backup import scrub_backup
+    from cxlab.persistence import atomic_text, locked_update
+    with locked_update(path):
+        text = path.read_text(encoding="utf-8")
+        new = patch_tiku(text, enabled, providers)
+        atomic_text(path.with_name(path.name + ".bak"), scrub_backup(text))
+        atomic_text(path, new)
     return path
 
 

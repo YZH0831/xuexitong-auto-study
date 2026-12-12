@@ -6,6 +6,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .persistence import atomic_text
+from .logutil import mask_text
 
 STATUS_LABEL = {
     "done": "已完成",
@@ -68,7 +69,7 @@ class Report:
             "title": title,
             "status": status,
             "status_label": STATUS_LABEL.get(status, status),
-            "note": note,
+            "note": mask_text(note) if isinstance(note, str) else note,
             "time": datetime.now().strftime("%H:%M:%S"),
         })
         self._snapshot()

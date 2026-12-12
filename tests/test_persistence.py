@@ -11,7 +11,7 @@ import pytest
 from cxlab.answers import QuestionBank
 from cxlab.logutil import setup_logging
 from cxlab.report import Report
-from defects import known, require
+from defects import require
 from tools import tiku_gui, web_ui
 
 
@@ -123,7 +123,6 @@ def test_same_second_reports(tmp_path, kind):
 
 
 @pytest.mark.parametrize("entry", ["web", "tiku"])
-@known("F09", "legacy plaintext must not survive in a backup")
 def test_backup_removes_sensitive_marker(tmp_path, monkeypatch, entry):
     config = tmp_path / "config.yaml"
     marker = "SYNTHETIC_VALUE"
@@ -146,18 +145,20 @@ def test_backup_removes_sensitive_marker(tmp_path, monkeypatch, entry):
     require(marker not in backup.read_text(encoding="utf-8"), "sensitive backup content")
 
 
-@known("F09", "exception text must be redacted like normal messages")
 def test_mask_final_exception_output(tmp_path, capsys):
     path = tmp_path / "fixture.log"
     logger = logging.getLogger("cxlab")
-    handlers, level = list(logger.handlers), logger.level
+    handlers, level, propagate = list(logger.handlers), logger.level, logger.propagate
+    logger.handlers.clear()
     marker = "SYNTHETIC_VALUE"
     try:
         setup_logging(tmp_path, logfile=path)
         logger.warning("password=%s", marker)
         assert marker not in path.read_text(encoding="utf-8")
         try:
-            raise ValueError("password=" + marker)
+            raise ValueError(f"password={marker}\nAuthorization: Bearer {marker}\n"
+                             f"Cookie: session={marker}\napi_key={marker}\n"
+                             f"token={marker}\ndpapi:{marker}")
         except ValueError:
             logger.exception("fixture")
         console = capsys.readouterr().out
@@ -169,6 +170,7 @@ def test_mask_final_exception_output(tmp_path, capsys):
             handler.close()
         logger.handlers[:] = handlers
         logger.setLevel(level)
+        logger.propagate = propagate
 
 
 @pytest.mark.parametrize("raw", ["null", '{"questions":false}', '[{"stem":"only"}]'])
@@ -227,3 +229,33 @@ def test_failed_session_save_preserves_old_bytes(tmp_path):
     assert json.loads(obj.state_file.read_text(encoding="utf-8")) == {"previous": True}
     obj.save_state()
     assert json.loads(obj.state_file.read_text(encoding="utf-8")) == {"cookies": [], "origins": []}
+
+
+def test_backup_inline_nested_multiline_and_comments():
+    import yaml
+    from cxlab.backup import scrub_backup
+    text = ("account: {password: SYNTH_PASS, phone: 'SYNTH_PHONE'}\n"
+            "quiz:\n  llm:\n    api_key: |\n      SYNTH_KEY\n"
+            "  tiku:\n    providers:\n    - token: 'SYNTH_TOKEN' # sample\n"
+            "label: keep\n")
+    cleaned = scrub_backup(text)
+    assert "SYNTH_" not in cleaned and "# sample" in cleaned
+    assert yaml.safe_load(cleaned)["label"] == "keep"
+
+
+def test_gui_without_yaml_scrubs_or_refuses_ambiguous_syntax(monkeypatch):
+    import sys
+    from cxlab.backup import scrub_backup
+    monkeypatch.setitem(sys.modules, "yaml", None)
+    assert "MARK" not in scrub_backup('quiz:\n  api_key: "MARK" # note\n')
+    with pytest.raises(ValueError):
+        scrub_backup("quiz: {api_key: MARK}")
+
+
+def test_backup_failure_prevents_main_write(tmp_path):
+    path = tmp_path / "config.yaml"
+    original = 'quiz:\n  llm:\n    api_key: "fixture"\n'
+    path.write_text(original, encoding="utf-8")
+    with patch("os.replace", side_effect=PermissionError("busy")), pytest.raises(PermissionError):
+        tiku_gui.save_tiku(False, [], path)
+    assert path.read_text(encoding="utf-8") == original

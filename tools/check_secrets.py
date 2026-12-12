@@ -8,7 +8,7 @@
 
 退出码：0 = 干净；1 = 发现疑似泄露（会列出 文件:行号 与脱敏后的片段）。
 
-除了扫「将被提交的文件」，默认模式还会检查本地备份 config.yaml.bak 里有没有留下
+除了扫「将被提交的文件」，默认模式还会检查本地备份 config.yaml.bak、config.yaml.webbak 里有没有留下
 明文 api_key（备份不需要密钥；它被 gitignore，普通扫描按设计是跳过它的）。
 
 配合 `.githooks/pre-commit` 使用（`bash tools/install_hooks.sh` 一键安装）。
@@ -52,9 +52,7 @@ ALLOW_LIST = {
 # 实测踩坑：用 SetDeepSeekKey 加密迁移时，旧明文正好被备份进了 config.yaml.bak。
 # 备份只是给「配置写坏了」兜底的，根本不需要带密钥，所以这里要求：
 # 备份里的 api_key 只能是空值或 DPAPI 密文（dpapi:…），否则报错。
-LOCAL_KEY_FILES = ("config.yaml.bak",)
-API_KEY_LINE = re.compile(r'^\s*api_key\s*:\s*(["\']?)([^"\'#\s]+)\1')
-ENCRYPTED_KEY_PREFIX = "dpapi:"
+LOCAL_KEY_FILES = ("config.yaml.bak", "config.yaml.webbak")
 
 
 def mask(s):
@@ -64,12 +62,14 @@ def mask(s):
 
 def iter_files(all_files=False, staged=False):
     if staged:
-        out = subprocess.run(["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
-                             cwd=ROOT, capture_output=True, text=True)
-        for line in out.stdout.splitlines():
-            p = ROOT / line.strip()
-            if p.is_file():
-                yield p
+        # Never use display-quoted filenames or the current working tree.
+        result = subprocess.run(
+            ["git", "diff", "--cached", "--no-renames", "--name-only", "-z", "--diff-filter=ACMTU"],
+            cwd=ROOT, capture_output=True, check=True,
+        )
+        for raw in result.stdout.split(b"\0"):
+            if raw:
+                yield ROOT / raw.decode("utf-8")
         return
     for p in ROOT.rglob("*"):
         if not p.is_file():
@@ -84,15 +84,22 @@ def iter_files(all_files=False, staged=False):
         yield p
 
 
-def scan_file(path):
-    try:
-        text = path.read_text(encoding="utf-8", errors="ignore")
-    except Exception:  # noqa: BLE001
-        return []
+def scan_file(path, *, staged=False):
     hits = []
     rel = path.relative_to(ROOT).as_posix()
+    if staged and (path.name.lower() in SKIP_FILES | set(LOCAL_KEY_FILES) | {".env"}
+                   or rel.split("/")[0].lower() in {"state", "output", "logs"}):
+        return [(rel, 0, "私人文件不得提交", "***")]
     if rel in ALLOW_LIST:
         return []
+    if staged:
+        data = subprocess.run(["git", "cat-file", "blob", ":" + rel], cwd=ROOT,
+                              capture_output=True, check=True).stdout
+        text = data.decode("utf-8", errors="ignore")
+    elif path.is_symlink():
+        return [(rel, 0, "不扫描链接指向的文件", "***")]
+    else:
+        text = path.read_text(encoding="utf-8", errors="ignore")
     for lineno, line in enumerate(text.splitlines(), 1):
         for label, rx in TOKEN_RES:
             for m in rx.finditer(line):
@@ -107,28 +114,19 @@ def scan_file(path):
 
 
 def scan_local_key_files():
-    """检查本地备份文件里有没有留下明文 Key。返回 hits 列表（与 scan_file 同构）。
+    """Check both recovery copies for credential fields without printing their values."""
+    sys.path.insert(0, str(ROOT))
+    from cxlab.backup import scrub_backup
 
-    只在「扫全量」模式（默认 / --all）下调用：它防的是磁盘上的泄露，
-    与「这次提交带没带密钥」无关，所以不放进 --staged 的提交拦截里。
-    """
     hits = []
     for name in LOCAL_KEY_FILES:
         path = ROOT / name
-        if not path.is_file():
-            continue
-        try:
-            text = path.read_text(encoding="utf-8", errors="ignore")
-        except Exception:  # noqa: BLE001
-            continue
-        for lineno, line in enumerate(text.splitlines(), 1):
-            m = API_KEY_LINE.match(line)
-            if not m:
-                continue
-            value = m.group(2)
-            if value.startswith(ENCRYPTED_KEY_PREFIX):
-                continue
-            hits.append((name, lineno, "备份文件含明文密钥", mask(value)))
+        if path.is_symlink():
+            hits.append((name, 0, "备份文件是链接", "***"))
+        elif path.is_file():
+            text = path.read_text(encoding="utf-8")
+            if scrub_backup(text) != text:
+                hits.append((name, 0, "备份文件含明文凭据", "***"))
     return hits
 
 
@@ -139,11 +137,15 @@ def main():
     args = ap.parse_args()
 
     hits, checked = [], 0
-    for f in iter_files(all_files=args.all, staged=args.staged):
-        checked += 1
-        hits.extend(scan_file(f))
-    if not args.staged:
-        hits.extend(scan_local_key_files())
+    try:
+        for f in iter_files(all_files=args.all, staged=args.staged):
+            checked += 1
+            hits.extend(scan_file(f, staged=args.staged))
+        if not args.staged:
+            hits.extend(scan_local_key_files())
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        print(f"✘ 扫描未完成（{type(exc).__name__}），请检查文件、备份与 Git 索引")
+        return 1
 
     if not hits:
         print(f"✔ 密钥扫描通过（检查了 {checked} 个文件，未发现密钥/Cookie/手机号）")
@@ -156,8 +158,7 @@ def main():
     print("  1) 密钥/密码请放到 config.yaml（已被 .gitignore 排除），不要写进代码或文档；")
     print("  2) 如果确实要写示例，用占位符 sk-你的key；")
     print("  3) 误报可加到 tools/check_secrets.py 的 ALLOW_LIST；")
-    print("  4) [备份文件含明文密钥] 重新运行 SetDeepSeekKey.bat 保存一次（会自动加密并"
-          "清理备份），或直接删掉该备份文件。")
+    print("  4) 请检查配置备份，妥善保留恢复所需的非敏感设置。")
     return 1
 
 

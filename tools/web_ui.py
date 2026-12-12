@@ -1013,13 +1013,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "message": f"配置未保存：{e}"}, 400)
                 return
             try:
-                with CONFIG_LOCK:
+                from cxlab.backup import scrub_backup
+                from cxlab.persistence import locked_update
+                with CONFIG_LOCK, locked_update(CONFIG):
                     backup = ROOT / "config.yaml.webbak"
-                    if CONFIG.exists() and not backup.exists():
-                        write_atomic(backup, CONFIG.read_bytes())
+                    source = backup if backup.exists() else CONFIG
+                    if source.exists():
+                        original = source.read_bytes()
+                        sanitized = scrub_backup(original.decode("utf-8")).encode("utf-8")
+                        if source != backup or sanitized != original:
+                            write_atomic(backup, sanitized)
                     write_atomic(CONFIG, contents)
-                    message = "已保存，原配置备份为 config.yaml.webbak" if backup.exists() else "已保存"
+                    message = "已保存，脱敏备份为 config.yaml.webbak" if backup.exists() else "已保存"
                 self._json({"ok": True, "message": message})
+            except ValueError:
+                self._json({"ok": False, "message": "无法安全备份旧配置，未保存"}, 500)
             except OSError as e:
                 self._json({"ok": False, "message": str(e)}, 500)
             return

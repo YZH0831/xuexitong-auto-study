@@ -11,8 +11,22 @@ from pathlib import Path
 _MASK_RULES = [
     (re.compile(r"sk-[A-Za-z0-9]{12,}"), "sk-****"),
     (re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), "1**********"),
-    (re.compile(r"(?i)(password|passwd|pwd)\s*[=:]\s*\S+"), r"\1=****"),
+    (re.compile(r"(?im)\b(authorization|cookie|set-cookie)\s*:\s*[^\r\n]+"), r"\1: ****"),
+    (re.compile(r"""(?i)\b(password|passwd|pwd|api_key|token|access_token|sms_code)["']?\s*[=:]\s*(?:"[^"\n]*"|'[^'\n]*'|[^\r\n&;,]+)"""), r"\1=****"),
+    (re.compile(r"(?i)\bdpapi:[^\s,;]+"), "dpapi:****"),
 ]
+
+
+def mask_text(text):
+    for pattern, replacement in _MASK_RULES:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+class MaskFormatter(logging.Formatter):
+    def format(self, record):
+        # Tracebacks and stack_info are appended after logging filters run.
+        return mask_text(super().format(record))
 
 
 class MaskFilter(logging.Filter):
@@ -23,9 +37,7 @@ class MaskFilter(logging.Filter):
             msg = record.getMessage()
         except Exception:  # noqa: BLE001
             return True
-        masked = msg
-        for rx, rep in _MASK_RULES:
-            masked = rx.sub(rep, masked)
+        masked = mask_text(msg)
         if masked != msg:
             record.msg, record.args = masked, ()
         return True
@@ -43,9 +55,13 @@ def setup_logging(log_dir, level="INFO", *, logfile=None):
 
     logger = logging.getLogger("cxlab")
     logger.setLevel(getattr(logging, str(level).upper(), logging.INFO))
-    logger.handlers.clear()
+    for handler in list(logger.handlers):
+        if isinstance(handler.formatter, MaskFormatter):
+            logger.removeHandler(handler)
+            handler.close()
+    logger.propagate = False
 
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S")
+    fmt = MaskFormatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S")
 
     mask = MaskFilter()
 

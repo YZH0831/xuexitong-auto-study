@@ -264,6 +264,23 @@ def parse_config(text, *, allow_empty=True):
         raise ConfigError("account.login_method 必须是 qr 或 password")
     if cfg.course.scope not in ("chapters", "task_center", "both"):
         raise ConfigError("course.scope 必须是 chapters、task_center 或 both")
+    # 兼容历史配置中的数字字符串，拒绝隐式 bool("false") 和 int(True)。
+    browser = cfg.browser
+    flag = browser.headless
+    if isinstance(flag, str) and flag.strip().lower() in ("true", "false"):
+        browser.headless = flag.strip().lower() == "true"
+    elif type(flag) is int and flag in (0, 1):
+        browser.headless = bool(flag)
+    elif type(flag) is not bool:
+        raise ConfigError("browser.headless 必须是布尔值")
+    for field, minimum in (("window_width", 1), ("window_height", 1),
+                           ("slow_mo", 0), ("page_timeout_ms", 0)):
+        value = browser[field]
+        if isinstance(value, str) and value.strip().isdecimal() and len(value.strip()) <= 10:
+            value = int(value)
+        if type(value) is not int or not minimum <= value <= 2147483647:
+            raise ConfigError(f"browser.{field} 必须是 {minimum} 至 2147483647 的整数")
+        browser[field] = value
     if cfg.homework.mode not in ("manual", "auto"):
         raise ConfigError("homework.mode 必须是 manual 或 auto")
     if cfg.quiz.on_unknown not in ("pause", "skip", "submit_blank"):

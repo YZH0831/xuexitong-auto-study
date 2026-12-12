@@ -107,26 +107,51 @@ class Runner:
 
     # ---------------- 入口 ----------------
     def run(self):
-        cfg, log = self.cfg, self.log
-        self.session = BrowserSession(cfg, log)
-        self.popup = PopupGuard(cfg, log)
-        self.bank = QuestionBank(cfg.quiz.answers_file, cfg.quiz.pool_file, log)
-        self.report = Report(cfg.output_dir, cfg.course.name_contains or cfg.course.url, log)
-        self.humanizer = Humanizer(cfg, log)
-        self.session.humanizer = self.humanizer
-        self.online = OnlineAnswer(cfg, log)
-        # 视频弹题复用同一个搜题实例（共享额度/节流/冷却），避免每个视频重置上限
-        self.session.online = self.online
-        # 视频弹题也接本地题库：查库优先，答对后沉淀，下次同一题不再烧额度
-        self.session.bank = self.bank
-        self.start_ts = time.time()
-        log.info(
-            f"拟人化操作: {'开启' if self.humanizer.enabled else '关闭'} | "
-            f"联网搜题: {'开启' if self.online.enabled else '关闭'}"
-            f"（上限 {self.online.max_searches or '∞'} 次，间隔 {self.online.min_interval:.0f}s）"
-        )
-
+        log = self.log
         try:
+            result = self._execute()
+        finally:
+            # 先记录统计，独立保存与关闭。保留原始非零退出码及取消时的 None。
+            self._finish_step("运行统计", self._summarize)
+            if self.bank is not None:
+                self._finish_step("保存题库", self.bank.save_pool)
+            if self.online is not None:
+                self._finish_step("关闭查询服务", self.online.close)
+            if self.session is not None:
+                self._finish_step("关闭浏览器", self.session.close)
+            if self.report is not None:
+                self._finish_step("写入报告", self.report.write)
+            log.info("运行结束 exit_code=%s", self.exit_code)
+        return self.exit_code or result
+
+    def _finish_step(self, label, action):
+        try:
+            action()
+        except (Exception, KeyboardInterrupt) as exc:
+            self.exit_code = self.exit_code or (130 if isinstance(exc, KeyboardInterrupt) else 1)
+            self.log.error("收尾失败 [%s] %s", label, type(exc).__name__)
+
+    def _execute(self):
+        cfg, log = self.cfg, self.log
+        try:
+            self.session = BrowserSession(cfg, log)
+            self.popup = PopupGuard(cfg, log)
+            self.bank = QuestionBank(cfg.quiz.answers_file, cfg.quiz.pool_file, log)
+            self.report = Report(cfg.output_dir, cfg.course.name_contains or cfg.course.url, log)
+            self.humanizer = Humanizer(cfg, log)
+            self.session.humanizer = self.humanizer
+            self.online = OnlineAnswer(cfg, log)
+            # 视频弹题复用同一个搜题实例（共享额度/节流/冷却），避免每个视频重置上限
+            self.session.online = self.online
+            # 视频弹题也接本地题库：查库优先，答对后沉淀，下次同一题不再烧额度
+            self.session.bank = self.bank
+            self.start_ts = time.time()
+            log.info(
+                f"拟人化操作: {'开启' if self.humanizer.enabled else '关闭'} | "
+                f"联网搜题: {'开启' if self.online.enabled else '关闭'}"
+                f"（上限 {self.online.max_searches or '∞'} 次，间隔 {self.online.min_interval:.0f}s）"
+            )
+
             if not login_mod.ensure_login(self.session, cfg, log):
                 self.report.add("登录", "账号登录", "failed", "登录失败或超时，请检查账号/网络后重试")
                 self.exit_code = 1
@@ -206,8 +231,8 @@ class Runner:
                         break
                     log.exception(f"课程 [{course.name}] 处理异常: {exc}")
                     self.report.add(course.name, "课程整体", "failed", str(exc)[:120])
-                finally:
-                    self.bank.save_pool()
+                # 停止或中断时，由 run 的独立收尾路径保存，避免覆盖原始异常。
+                self.bank.save_pool()
                 if idx < len(courses):
                     # 回到学习空间，准备下一门课程
                     try:
@@ -228,47 +253,37 @@ class Runner:
             log.exception(f"运行异常: {exc}")
             if self.report is not None:
                 self.report.add("全局", "运行异常", "failed", str(exc)[:120])
-        finally:
-            if self.report is not None and self.online is not None:
-                st = self.online.stats()
-                self.report.add(
-                    "全局",
-                    "本次运行概况",
-                    "skipped",
-                    f"处理任务点 {self.task_count} 个；联网搜题 {st['searches']} 次（命中 {st['hits']}）；"
-                    f"风控告警 {self.popup.risk_events if self.popup else 0} 次"
-                    + (f"；停止原因：{self.stop_reason}" if self.stop_reason else "")
-                    + (f"；断网等待 {self.net_wait_count} 次" if self.net_wait_count else "")
-                    + (f"；自动重登录 {self.relogin_count} 次"
-                       if (self.relogin_count or self.relogin_failed) else "")
-                    + (f"（失败 {self.relogin_failed} 次）" if self.relogin_failed else ""),
-                )
-            if self.bank is not None:
-                self.bank.save_pool()
-            if self.report is not None:
-                self.report.write()
-            # 本次结果 vs 平台进度（避免把"处理过"误读成"已完成"）
-            if self.done_this_run or self.failed_this_run:
-                log.info("=" * 62)
-                log.info("本次结果对照（以平台登记为准，等同手机端所见）")
-                log.info(f"  ✔ 平台已登记完成 {len(self.done_this_run)} 个"
-                         + ("：" + "、".join(t[:22] for t in self.done_this_run[:8]) if self.done_this_run else ""))
-                log.info(f"  ✘ 未完成/需人工 {len(self.failed_this_run)} 个"
-                         + ("：" + "、".join(t[:22] for t in self.failed_this_run[:8]) if self.failed_this_run else ""))
-                if self.platform_total:
-                    log.info(f"  平台当前进度：{self.platform_done}/{self.platform_total}"
-                             "（手机端显示的就是这个数字）")
-                log.info("  说明：日志中的「列表第 N/M 个」是章节序号，不代表已完成数量")
-                log.info("=" * 62)
-            if self.online is not None:
-                try:
-                    self.online.close()      # 关掉搜题用的独立小窗
-                except Exception:  # noqa: BLE001
-                    pass
-            if self.session is not None:
-                self.session.close()
-            log.info("运行结束")
         return self.exit_code
+
+    def _summarize(self):
+        log = self.log
+        if self.report is not None and self.online is not None:
+            st = self.online.stats()
+            self.report.add(
+                "全局",
+                "本次运行概况",
+                "skipped",
+                f"处理任务点 {self.task_count} 个；联网搜题 {st['searches']} 次（命中 {st['hits']}）；"
+                f"风控告警 {self.popup.risk_events if self.popup else 0} 次"
+                + (f"；停止原因：{self.stop_reason}" if self.stop_reason else "")
+                + (f"；断网等待 {self.net_wait_count} 次" if self.net_wait_count else "")
+                + (f"；自动重登录 {self.relogin_count} 次"
+                   if (self.relogin_count or self.relogin_failed) else "")
+                + (f"（失败 {self.relogin_failed} 次）" if self.relogin_failed else ""),
+            )
+        # 本次结果 vs 平台进度（避免把"处理过"误读成"已完成"）
+        if self.done_this_run or self.failed_this_run:
+            log.info("=" * 62)
+            log.info("本次结果对照（以平台登记为准，等同手机端所见）")
+            log.info(f"  ✔ 平台已登记完成 {len(self.done_this_run)} 个"
+                     + ("：" + "、".join(t[:22] for t in self.done_this_run[:8]) if self.done_this_run else ""))
+            log.info(f"  ✘ 未完成/需人工 {len(self.failed_this_run)} 个"
+                     + ("：" + "、".join(t[:22] for t in self.failed_this_run[:8]) if self.failed_this_run else ""))
+            if self.platform_total:
+                log.info(f"  平台当前进度：{self.platform_done}/{self.platform_total}"
+                         "（手机端显示的就是这个数字）")
+            log.info("  说明：日志中的「列表第 N/M 个」是章节序号，不代表已完成数量")
+            log.info("=" * 62)
 
     # ---------------- 单门课程 ----------------
     def process_one_course(self):

@@ -54,7 +54,6 @@ def test_reject_unknown_homework_mode():
 
 
 @pytest.mark.parametrize("value", ["window_width: bad", "headless: 'false'"])
-@known("F14", "reject or normalize invalid browser settings before launch")
 def test_browser_settings_checked_before_launch(value):
     try:
         cfg = parse_config("browser: {" + value + "}")
@@ -181,7 +180,6 @@ def test_run_exit_and_cleanup(app, session, monkeypatch, reason, code):
 
 
 @pytest.mark.parametrize("failure", ["pool", "report", "init"])
-@known("F07", "cleanup must survive construction or persistence errors")
 def test_cleanup_after_failure(app, session, monkeypatch, failure):
     monkeypatch.setattr(runner.login_mod, "ensure_login", lambda *a: False)
     target, attr = {"pool": (QuestionBank, "save_pool"), "report": (Report, "write"),
@@ -200,7 +198,6 @@ def test_cleanup_after_failure(app, session, monkeypatch, failure):
                 f"{failure}: session={session.close.call_count}, online={close.call_count}")
 
 
-@known("F07", "partial browser construction must release resources")
 def test_partial_browser_construction(app, monkeypatch):
     factory = Mock()
     driver = factory.return_value.start.return_value
@@ -212,7 +209,6 @@ def test_partial_browser_construction(app, monkeypatch):
     require(child.close.call_count == driver.stop.call_count == 1, "context startup leaked")
 
 
-@known("F07", "one failing closer must not prevent other cleanup")
 def test_close_remaining_resources():
     obj = browser.BrowserSession.__new__(browser.BrowserSession)
     obj.context, obj.browser, obj.pw, obj.save_state = Mock(), Mock(), Mock(), Mock()
@@ -272,3 +268,40 @@ def test_stop_reaches_run_and_prevents_next_course(app, session, monkeypatch, ro
     session.close.assert_called_once()
     assert any(r["status"] == "manual" and "protective stop" in r["note"]
                for r in app.report.rows)
+
+
+@pytest.mark.parametrize("value", ["window_height: -1", "window_width: true",
+                                   "slow_mo: -1", "page_timeout_ms: bad", "headless: []"])
+def test_bad_browser_values(value):
+    with pytest.raises(ConfigError):
+        parse_config("browser: {" + value + "}")
+
+
+def test_legacy_numeric_settings():
+    cfg = parse_config("browser: {window_width: '1024', slow_mo: 0, headless: 'false'}")
+    assert cfg.browser.window_width == 1024 and cfg.browser.headless is False
+
+
+def test_cleanup_keeps_primary_stop_and_closes_everything(app, session, monkeypatch):
+    monkeypatch.setattr(course, "choose_courses", Mock(side_effect=RiskControlStop("halt")))
+    monkeypatch.setattr(QuestionBank, "save_pool", Mock(side_effect=OSError("pool")))
+    monkeypatch.setattr(Report, "write", Mock(side_effect=OSError("report")))
+    with patch.object(runner.OnlineAnswer, "close", side_effect=OSError("service")) as close:
+        assert app.run() == 2
+    close.assert_called_once()
+    session.close.assert_called_once()
+
+
+def test_init_after_context_never_saves_partial_state(app, monkeypatch):
+    factory = Mock()
+    driver = factory.return_value.start.return_value
+    child = driver.chromium.launch.return_value
+    ctx = child.new_context.return_value
+    ctx.new_page.side_effect = KeyboardInterrupt
+    monkeypatch.setattr(browser, "sync_playwright", factory)
+    with pytest.raises(KeyboardInterrupt):
+        browser.BrowserSession(app.cfg, app.log)
+    ctx.storage_state.assert_not_called()
+    ctx.close.assert_called_once()
+    child.close.assert_called_once()
+    driver.stop.assert_called_once()

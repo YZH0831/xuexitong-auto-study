@@ -640,8 +640,8 @@ class OnlineAnswer:
         if self._win_ctx is not None:
             try:
                 self._win_ctx.close()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:
+                self.log.warning("独立查询上下文关闭失败: %s", type(exc).__name__)
             self._win_ctx = None
 
     def search_cross(self, context, stem, options, qtype=""):

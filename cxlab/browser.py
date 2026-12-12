@@ -35,25 +35,31 @@ class BrowserSession:
         self.multi_terminal_at = 0.0        # 最近一次多终端登录提示的时间
         self.multi_terminal_detail = ""     # 提示原文里的「时间/设备」摘要，便于判定是否自己触发
         self.multi_terminal_kicked = False  # 最近一次核验的结论：是否真的被顶号
-        self.pw = sync_playwright().start()
-        self.browser = self._launch()
-        storage = Path(cfg.state_dir) / "storage_state.json"
-        ctx_kwargs = dict(
-            user_agent=UA,
-            viewport={"width": int(cfg.browser.window_width), "height": int(cfg.browser.window_height)},
-            locale="zh-CN",
-            timezone_id="Asia/Shanghai",
-        )
-        if storage.exists():
-            ctx_kwargs["storage_state"] = str(storage)
-            log.info(f"已加载登录态文件: {storage}")
-        self.context = self.browser.new_context(**ctx_kwargs)
-        self.context.set_default_timeout(int(cfg.browser.page_timeout_ms))
-        self.page = self.context.new_page()
-        self.page.on("dialog", self._on_dialog)
-        self._known_pages = {id(p) for p in self.context.pages}
-        self.context.on("page", self._on_new_page)
-        log.info(f"浏览器已启动 channel={self._channel_used} headless={cfg.browser.headless}")
+        self.pw = self.browser = self.context = None
+        try:
+            self.pw = sync_playwright().start()
+            self.browser = self._launch()
+            storage = Path(cfg.state_dir) / "storage_state.json"
+            ctx_kwargs = dict(
+                user_agent=UA,
+                viewport={"width": int(cfg.browser.window_width), "height": int(cfg.browser.window_height)},
+                locale="zh-CN",
+                timezone_id="Asia/Shanghai",
+            )
+            if storage.exists():
+                ctx_kwargs["storage_state"] = str(storage)
+                log.info(f"已加载登录态文件: {storage}")
+            self.context = self.browser.new_context(**ctx_kwargs)
+            self.context.set_default_timeout(int(cfg.browser.page_timeout_ms))
+            self.page = self.context.new_page()
+            self.page.on("dialog", self._on_dialog)
+            self._known_pages = {id(p) for p in self.context.pages}
+            self.context.on("page", self._on_new_page)
+            log.info(f"浏览器已启动 channel={self._channel_used} headless={cfg.browser.headless}")
+        except BaseException:
+            # 启动中断也要归还已经取得的资源，不能覆盖先前的登录态。
+            self._close(save=False)
+            raise
 
     # ---------------- 启动 ----------------
     def _launch(self):
@@ -217,13 +223,23 @@ class BrowserSession:
 
     # ---------------- 收尾 ----------------
     def close(self):
-        try:
-            self.save_state()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            self.context.close()
-            self.browser.close()
-            self.pw.stop()
-        except Exception:  # noqa: BLE001
-            pass
+        self._close(save=True)
+
+    def _close(self, *, save):
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        actions = []
+        if save and self.context is not None:
+            actions.append(("保存登录态", self.save_state))
+        for name, resource, method in (("上下文", self.context, "close"),
+                                       ("浏览器", self.browser, "close"),
+                                       ("驱动", self.pw, "stop")):
+            if resource is not None:
+                actions.append((name, getattr(resource, method)))
+        for label, action in actions:
+            try:
+                action()
+            except (Exception, KeyboardInterrupt) as exc:
+                if getattr(self, "log", None):
+                    self.log.warning("会话收尾失败 [%s] %s", label, type(exc).__name__)

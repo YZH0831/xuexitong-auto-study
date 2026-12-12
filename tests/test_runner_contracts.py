@@ -1,0 +1,225 @@
+"""State, stop, cancellation and resource ownership under injected failures."""
+import json
+import logging
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+
+from cxlab import browser, course, homework, quiz, runner
+from cxlab.answers import QuestionBank
+from cxlab.config import ConfigError, parse_config
+from cxlab.popups import RiskControlStop
+from cxlab.report import Report
+from defects import known, require
+
+
+@pytest.fixture
+def app(tmp_path):
+    cfg = parse_config("{}")
+    cfg.output_dir = str(tmp_path / "out")
+    cfg.state_dir = str(tmp_path / "state")
+    cfg.quiz.answers_file = str(tmp_path / "answers.json")
+    cfg.quiz.pool_file = str(tmp_path / "pool.json")
+    args = SimpleNamespace(dry_run=False, only="", pick=False, select="", list_courses=False)
+    return runner.Runner(cfg, logging.getLogger("audit"), args)
+
+
+@pytest.mark.parametrize("scope", ["chapters", "task_center", "both"])
+@known("F01", "dry-run must not dispatch active work")
+def test_dry_run_never_dispatches_work(app, scope, monkeypatch):
+    app.cfg.course.scope = scope
+    app.args.dry_run = True
+    app.course = SimpleNamespace(url="")
+    calls = []
+    app.process_chapters = lambda: None  # scanner itself is outside this boundary
+    app.process_task_center = lambda: calls.append("task_center")
+    monkeypatch.setattr(homework, "run_homework", lambda *a: calls.append("homework"))
+    app.process_one_course()
+    require(not calls, f"dry-run dispatched {calls}")
+
+
+@pytest.mark.parametrize("bad", ["course: []", "browser: false", "quiz: {on_unknown: typo}",
+                                 "account: {login_method: password}", "course: {scope: other}"])
+def test_reject_malformed_config(bad):
+    with pytest.raises(ConfigError):
+        parse_config(bad)
+
+
+@known("F01", "an unknown mode must not select automatic submission")
+def test_reject_unknown_homework_mode():
+    try:
+        cfg = parse_config("homework: {mode: manuall}")
+    except ConfigError:
+        return
+    require(cfg.homework.mode == "manual", "invalid mode reached automatic path")
+
+
+@pytest.mark.parametrize("value", ["window_width: bad", "headless: 'false'"])
+@known("F14", "reject or normalize invalid browser settings before launch")
+def test_browser_settings_checked_before_launch(value):
+    try:
+        cfg = parse_config("browser: {" + value + "}")
+    except ConfigError:
+        return
+    require(cfg.browser.headless is False and type(cfg.browser.window_width) is int
+            and cfg.browser.window_width > 0, "unsafe browser scalar accepted")
+
+
+@known("F03", "stop signal must reach the runner")
+def test_quiz_stop_precedes_parsing(app, monkeypatch):
+    popup = Mock()
+    popup.tick.side_effect = RiskControlStop("fixture stop")
+    parsed = []
+    monkeypatch.setattr(quiz, "_wait", lambda *a: None)
+    monkeypatch.setattr(quiz, "extract_questions", lambda *a: parsed.append(True) or [])
+    monkeypatch.setattr(quiz, "_containers", lambda page: [])
+    try:
+        quiz.run_quiz(None, app.cfg, app.log, object(), popup, None)
+    except RiskControlStop as exc:
+        assert str(exc) == "fixture stop" and not parsed
+        return
+    require(False, f"stop was swallowed, entered parser={bool(parsed)}")
+
+
+def prepare_chapter(app, monkeypatch, hint):
+    app.report = Report(app.cfg.output_dir, "synthetic", app.log)
+    app.session = Mock()
+    app.humanizer = Mock()
+    app._ensure_session = lambda *a: True
+    app._try_local_repair = lambda *a: False
+    app._open_chapter = lambda ch: (object(), object())
+    app._process_attachment_cards = lambda *a: ("done", "local result", "video")
+    app._refresh_platform_progress = lambda *a, **kw: None
+    app._verify_chapter = lambda *a, **kw: hint
+    monkeypatch.setattr(course, "card_jobs", lambda cards: [
+        {"jobid": "fixture", "kind": "video", "passed": False}
+    ])
+
+
+@pytest.mark.parametrize("hint, outcome", [(0, "done"), (1, "failed")])
+def test_verified_result_controls_report(app, monkeypatch, hint, outcome):
+    prepare_chapter(app, monkeypatch, hint)
+    result = app.process_chapter(course.Chapter("x", "sample", None, 1))
+    assert result == outcome
+    on_disk = json.loads(app.report.progress_path.read_text(encoding="utf-8"))
+    assert on_disk["rows"][-1]["status"] == result
+    assert ("sample" in app.done_this_run) == (result == "done")
+    assert ("sample" in app.failed_this_run) == (result == "failed")
+
+
+@known("F04", "unknown platform state must not be reported as registered")
+def test_unknown_is_never_reported_done(app, monkeypatch, caplog):
+    prepare_chapter(app, monkeypatch, None)
+    app.cfg.safety.retry_rounds = 0
+    with caplog.at_level(logging.INFO, logger="audit"):
+        app._run_rounds([course.Chapter("x", "sample", None, 1)])
+    snapshot = json.loads(app.report.progress_path.read_text(encoding="utf-8"))
+    outcomes = [r["status"] for r in snapshot["rows"]]
+    assert outcomes
+    require("done" not in outcomes and not app.done_this_run and "平台已登记" not in caplog.text,
+            f"unknown reported as {outcomes}, completed={app.done_this_run}")
+
+
+@pytest.fixture
+def session(monkeypatch):
+    fake = Mock()
+    monkeypatch.setattr(runner, "BrowserSession", lambda *a: fake)
+    monkeypatch.setattr(runner.login_mod, "ensure_login", lambda *a: True)
+    return fake
+
+
+@known("F05", "retry queues belong to one course only")
+def test_retry_never_crosses_course(app, session, monkeypatch):
+    a, b = (SimpleNamespace(name=name) for name in ("A", "B"))
+    monkeypatch.setattr(course, "choose_courses", lambda *args: [a, b])
+    monkeypatch.setattr(course, "enter_course", lambda session, card, *args: card)
+    app.cfg.safety.retry_rounds = 1
+    app._ensure_session = lambda *a: True
+    app._try_local_repair = lambda *a: False
+    app.process_one_course = lambda: app._run_rounds([
+        course.Chapter(app.course.name, "item", None, 1)
+    ])
+    seen = []
+
+    def visit(ch):
+        seen.append((app.course.name, ch.id))
+        if ch.id == "A":
+            app.failed_chapters.append(ch)
+            return "failed"
+        ch.hint = 0
+        return "done"
+
+    app.process_chapter = visit
+    with patch.object(runner.Humanizer, "scroll"), patch.object(runner.Humanizer, "task_interval"):
+        assert app.run() == 0
+    assert ("A", "A") in seen and ("B", "B") in seen
+    require(("B", "A") not in seen, f"visits={seen}")
+
+
+@pytest.mark.parametrize("reason, code", [("interrupt", 130), ("risk", 2),
+                                          ("error", 1), ("cancel", None), ("login", 1)])
+def test_run_exit_and_cleanup(app, session, monkeypatch, reason, code):
+    app.cfg.safety.confirm_before_run = True
+    app._confirm_plan = lambda *a: False
+    select = Mock(return_value=[SimpleNamespace(name="fixture")])
+    if reason == "login":
+        monkeypatch.setattr(runner.login_mod, "ensure_login", lambda *a: False)
+    elif reason != "cancel":
+        select.side_effect = {"interrupt": KeyboardInterrupt(), "risk": RiskControlStop("stop"),
+                              "error": ValueError("synthetic")}[reason]
+    monkeypatch.setattr(course, "choose_courses", select)
+    with patch.object(course, "enter_course") as enter:
+        assert app.run() == code
+        enter.assert_not_called()
+    session.close.assert_called_once()
+    assert not app.report.progress_path.exists()
+    [final] = app.report.output_dir.glob("*.json")
+    rows = json.loads(final.read_text(encoding="utf-8"))["rows"]
+    assert not any(row["status"] == "done" for row in rows)
+    if reason == "cancel":
+        assert any("取消" in row["note"] for row in rows)
+    if reason == "risk":
+        assert any(row["status"] == "manual" for row in rows)
+
+
+@pytest.mark.parametrize("failure", ["pool", "report", "init"])
+@known("F07", "cleanup must survive construction or persistence errors")
+def test_cleanup_after_failure(app, session, monkeypatch, failure):
+    monkeypatch.setattr(runner.login_mod, "ensure_login", lambda *a: False)
+    target, attr = {"pool": (QuestionBank, "save_pool"), "report": (Report, "write"),
+                    "init": (runner, "Humanizer")}[failure]
+    fault = Mock(side_effect=OSError("fixture failure"))
+    monkeypatch.setattr(target, attr, fault)
+    with patch.object(runner.OnlineAnswer, "close") as close:
+        try:
+            rc = app.run()
+        except OSError as exc:
+            assert str(exc) == "fixture failure"
+        else:
+            assert rc == 1
+        assert fault.called
+        require(session.close.call_count == 1 and close.call_count == int(failure != "init"),
+                f"{failure}: session={session.close.call_count}, online={close.call_count}")
+
+
+@known("F07", "partial browser construction must release resources")
+def test_partial_browser_construction(app, monkeypatch):
+    factory = Mock()
+    driver = factory.return_value.start.return_value
+    child = driver.chromium.launch.return_value
+    child.new_context.side_effect = OSError("fixture context")
+    monkeypatch.setattr(browser, "sync_playwright", factory)
+    with pytest.raises(OSError, match="fixture context"):
+        browser.BrowserSession(app.cfg, app.log)
+    require(child.close.call_count == driver.stop.call_count == 1, "context startup leaked")
+
+
+@known("F07", "one failing closer must not prevent other cleanup")
+def test_close_remaining_resources():
+    obj = browser.BrowserSession.__new__(browser.BrowserSession)
+    obj.context, obj.browser, obj.pw, obj.save_state = Mock(), Mock(), Mock(), Mock()
+    obj.context.close.side_effect = OSError("fixture close")
+    obj.close()
+    obj.context.close.assert_called_once()
+    require(obj.browser.close.call_count == obj.pw.stop.call_count == 1, "driver not stopped")

@@ -1,8 +1,15 @@
 [run]
 branch = True
-source = cxlab,tools,main
+source = cxlab,tools
 parallel = True
-relative_files = True
+
+[paths]
+cxlab =
+    cxlab
+    */project/cxlab
+tools =
+    tools
+    */project/tools
 
 [report]
 precision = 1

@@ -1,4 +1,5 @@
 """Build only temporary distributions with synthetic data and a local Git index."""
+import os
 import shutil
 import subprocess
 import sys
@@ -8,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from defects import known, require
-from offline import ROOT
+from offline import ROOT, TESTS
 
 
 ENTRY = {
@@ -21,8 +22,13 @@ ENTRY = {
 
 
 def run(root, *command, expected=0):
+    env = os.environ.copy()
+    if command[0] == sys.executable and env.get("CXLAB_TEST_COVERAGE") == "1":
+        env.setdefault("COVERAGE_FILE", str(ROOT / ".coverage"))
+        command = (sys.executable, "-m", "coverage", "run",
+                   "--rcfile=" + str(TESTS / "worker.coveragerc"), *command[1:])
     result = subprocess.run(
-        command, cwd=root, capture_output=True, text=True, encoding="utf-8",
+        command, cwd=root, env=env, capture_output=True, text=True, encoding="utf-8",
         errors="replace", timeout=40, stdin=subprocess.DEVNULL,
     )
     if expected is not None:

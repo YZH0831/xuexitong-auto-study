@@ -69,3 +69,51 @@ def offline_case(request, tmp_path, monkeypatch):
 def pytest_sessionfinish(session, exitstatus):
     if session.config.offline_guard.violations:
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def pytest_addoption(parser):
+    parser.addoption("--check-inventory", action="store_true",
+                     help="Require the full offline baseline and reject unexpected skips")
+
+
+def pytest_collection_finish(session):
+    session.config.offline_count = len(session.items)
+    if not session.config.getoption("--check-inventory"):
+        return
+    expected = {}
+    for line in Path(__file__).with_name("collection.txt").read_text(encoding="utf-8").splitlines():
+        target, node = line.split(" ", 1)
+        if target not in ("all", "windows") or node in expected:
+            raise pytest.UsageError(f"Invalid inventory row {line!r}")
+        expected[node] = target
+    actual = {item.nodeid for item in session.items}
+    missing = expected.keys() - actual
+    if missing or len(actual) != len(session.items):
+        raise pytest.UsageError(f"Missing or duplicate offline tests. Missing={sorted(missing)}")
+    for item in session.items:
+        if item.get_closest_marker("xfail") and not item.get_closest_marker("known"):
+            raise pytest.UsageError(f"Untracked xfail on {item.nodeid}")
+    session.config.allowed_skips = {
+        node for node, target in expected.items() if target == "windows" and os.name != "nt"
+    }
+
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_makereport(item, call):
+    report = (yield).get_result()
+    if not item.config.getoption("--check-inventory") or not report.skipped:
+        return
+    if hasattr(report, "wasxfail") and item.get_closest_marker("known"):
+        return
+    if item.nodeid not in item.config.allowed_skips:
+        report.outcome = "failed"
+        report.longrepr = f"Unexpected skip for {item.nodeid} {report.longrepr}"
+
+
+def pytest_terminal_summary(terminalreporter):
+    stats = terminalreporter.stats
+    counts = {k: len(stats.get(k, [])) for k in
+              ("passed", "failed", "error", "skipped", "xfailed", "xpassed", "deselected")}
+    count = getattr(terminalreporter.config, "offline_count", 0)
+    terminalreporter.write_line(f"Offline selected={count} {counts}")
+    terminalreporter.write_line(f"Outside offline suite ({len(LIVE)}): " + ", ".join(LIVE))

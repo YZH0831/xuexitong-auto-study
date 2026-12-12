@@ -45,3 +45,8 @@ desktop.ini
 
 # 本地私人笔记（开发日志等），绝不入库
 *.local.md
+
+# Local test coverage
+.coverage
+.coverage.*
+coverage.json

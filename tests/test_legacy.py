@@ -16,7 +16,7 @@ def test_script(name, tmp_path):
     command = [sys.executable, "-B"]
     env = os.environ.copy()
     if os.environ.get("CXLAB_TEST_COVERAGE") == "1":
-        env["COVERAGE_FILE"] = str(ROOT / ".coverage")
+        env.setdefault("COVERAGE_FILE", str(ROOT / ".coverage"))
         command += ["-m", "coverage", "run", "--parallel-mode", "--branch",
                     "--rcfile=" + str(TESTS / "worker.coveragerc")]
     result = subprocess.run(

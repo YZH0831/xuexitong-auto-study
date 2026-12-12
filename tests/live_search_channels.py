@@ -1,16 +1,4 @@
-# -*- coding: utf-8 -*-
-"""验证联网搜题的两条取页通道：HTTP 直取（主）与独立小窗（退路）。
-
-- 离线部分（任何环境都跑）：HTML→文本、限流页判定、额度计算、默认配置项齐全。
-- 联网/浏览器部分（能跑才跑）：真的去取一次搜索页。取不到不算失败——CI 的机房 IP
-  常被搜索引擎弹验证码、Linux 上也没有 Edge；这属于环境不可用，标 SKIP。
-  在开发机上它是一次真实的端到端验证。
-
-为什么要测退路：HTTP 直取是主路径，一旦网络环境变化取不到内容，全靠小窗兜底；
-如果这条路是坏的，搜题会静默失效。
-
-用法：.venv\\Scripts\\python.exe tests/live_search_channels.py
-"""
+"""手动实机取页检查。默认离线断言见 test_search_channels.py 和 test_channels.py。"""
 import copy
 import logging
 import sys
@@ -60,37 +48,6 @@ def main():
     # 不读 config.yaml（CI 上没有）：直接用内置默认值
     cfg = Config(copy.deepcopy(DEFAULTS))
     o = OnlineAnswer(cfg, logging.getLogger("ch"))
-
-    # ---------- 离线：HTML → 文本 ----------
-    html = ("<html><head><script>var a=1;</script><style>x{}</style></head>"
-            "<body><div>正确答案：A</div><p>解析&nbsp;内容</p></body></html>")
-    text = OnlineAnswer._html_to_text(html)
-    check("HTML 转文本去掉 script/style", "var a" not in text and "x{}" not in text, f"({text!r})")
-    check("HTML 转文本还原实体", "解析 内容" in text)
-    check("验证码页会被识别为限流", OnlineAnswer._looks_blocked(
-        "搜狗搜索 返回首页>> IP：1.2.3.4 此验证码用于确认这些请求不是自动程序发出的 验证码："))
-    check("正常结果页不会被误判", not OnlineAnswer._looks_blocked(
-        "实验室安全 正确答案 - 搜索 " + "相关结果内容" * 40))
-
-    # ---------- 离线：额度 ----------
-    check("初始剩余额度 = 上限", o.remaining() == o.max_searches)
-    o.count = o.max_searches - 3
-    check("额度计算正确", o.remaining() == 3)
-    o.count = o.max_searches
-    ok, _ = o.can_search()
-    check("用尽后不可再搜", ok is False)
-    o.count = 0
-
-    # ---------- 离线：默认配置项齐全 ----------
-    osc = DEFAULTS["quiz"]["online_search"]
-    check("默认开启后台 HTTP 直取", osc.get("background_fetch") is True and o.background is True)
-    check("默认保留额度已配置", osc.get("quota_reserve", 0) > 0, f"(reserve={o.reserve})")
-    check("退路小窗尺寸已配置", o.win_w > 0 and o.win_h > 0, f"({o.win_w}x{o.win_h})")
-    check("弹题默认单源搜索", DEFAULTS["video"].get("popup_online_mode") == "single")
-
-    # ---------- 离线：没开过小窗时 close() 是空操作 ----------
-    o.close()
-    check("未开小窗时 close() 安全", o._win_ctx is None)
 
     # ---------- 联网：HTTP 直取 ----------
     url = ENGINES["bing"].format(q=urllib.parse.quote("实验室安全 正确答案"))

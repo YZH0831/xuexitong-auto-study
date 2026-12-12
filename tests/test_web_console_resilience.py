@@ -299,7 +299,8 @@ class ConsoleResilienceTests(unittest.TestCase):
     def test_cli_rejects_invalid_settings_before_launch(self):
         ui.CONFIG.write_text("browser: false\n", encoding="utf-8")
         result = subprocess.run(
-            [sys.executable, str(PROJECT / "main.py"), "--config", str(ui.CONFIG), "--dry-run"],
+            [sys.executable, str(PROJECT / "tests/script_worker.py"), "invalid_cli",
+             "--config", str(ui.CONFIG), "--dry-run"],
             capture_output=True, timeout=20,
             env=ui._child_env(),
         )

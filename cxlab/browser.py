@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
 """浏览器会话管理：启动 Edge/Chrome、登录态持久化、新标签页捕获、会话保活。"""
+import json
 import re
 import time
 from pathlib import Path
+
+from .persistence import atomic_text
 
 # 网络层错误标记（与"登录失效"区分开）
 NET_ERROR_MARKERS = (
@@ -137,7 +140,7 @@ class BrowserSession:
 
     def save_state(self):
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        self.context.storage_state(path=str(self.state_file))
+        atomic_text(self.state_file, json.dumps(self.context.storage_state(), ensure_ascii=False))
         self.log.info(f"登录态已保存: {self.state_file.resolve()}")
 
     # ---------------- 新标签页捕获 ----------------

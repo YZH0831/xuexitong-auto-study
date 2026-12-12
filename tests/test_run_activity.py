@@ -143,3 +143,39 @@ def test_watcher_requires_fresh_matching_success(tmp_path, monkeypatch, code, ou
     monkeypatch.setattr(autopilot, "popup", popup)
     assert autopilot.main() == code
     assert ("任务完成" in str(popup.call_args_list)) == complete
+
+
+def test_two_process_pool_saves_merge(tmp_path):
+    import json
+    script = """
+from cxlab.answers import QuestionBank
+from pathlib import Path
+import logging, sys
+base = Path(sys.argv[1])
+bank = QuestionBank(base/'answers.json', base/'pool.json', logging.getLogger())
+bank.record(sys.argv[2], 'A')
+print('ready', flush=True)
+input()
+bank.save_pool()
+"""
+    children = []
+    try:
+        for name in ("first", "second"):
+            child = subprocess.Popen([sys.executable, "-B", "-c", script, str(tmp_path), name],
+                                     cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            children.append(child)
+            assert child.stdout.readline().strip() == b"ready"
+        for child in children:
+            child.stdin.write(b"save\n")
+            child.stdin.flush()
+        for child in children:
+            assert child.wait(timeout=10) == 0
+        saved = json.loads((tmp_path / "pool.json").read_text(encoding="utf-8"))
+        assert {x["stem"] for x in saved} == {"first", "second"}
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+            child.stdin.close()
+            child.stdout.close()

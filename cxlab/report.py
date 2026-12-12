@@ -3,6 +3,9 @@
 import json
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
+
+from .persistence import atomic_text
 
 STATUS_LABEL = {
     "done": "已完成",
@@ -32,7 +35,8 @@ class Report:
         self.current_course = ""
         # 进行中快照：进程被强制终止（休眠/关机/被杀，退出码 1073807364 那种）时
         # finally 不会执行，没有它就一点汇总统计都留不下。
-        self.progress_path = self.output_dir / "完成报告_进行中.json"
+        self.run_id = uuid4().hex
+        self.progress_path = self.output_dir / f"完成报告_进行中_{self.run_id}.json"
 
     def set_course(self, name):
         """多课程模式下给分组加课程前缀。"""
@@ -41,19 +45,20 @@ class Report:
     def _snapshot(self):
         """把当前进度落盘；失败不影响主流程。"""
         try:
-            self.progress_path.write_text(
+            atomic_text(
+                self.progress_path,
                 json.dumps({
+                    "run_id": self.run_id,
                     "course": self.course_name,
                     "start": self.start.strftime("%Y-%m-%d %H:%M:%S"),
                     "updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "in_progress": True,
                     "counts": self.counts(),
                     "rows": self.rows,
-                }, ensure_ascii=False, indent=2),
-                encoding="utf-8",
+                }, ensure_ascii=False),
             )
-        except Exception:  # noqa: BLE001
-            pass
+        except (OSError, TypeError, ValueError) as exc:
+            self.log.warning("快照保存失败 [%s] %s", self.run_id, type(exc).__name__)
 
     def add(self, group, title, status, note=""):
         if self.current_course:
@@ -117,28 +122,29 @@ class Report:
             "> 说明：「需人工」的条目已在浏览器中打开或给出提示，请手动完成后再运行一次程序复核。",
             "",
         ]
-        md_path = self.output_dir / f"完成报告_{ts}.md"
-        md_path.write_text("\n".join(md), encoding="utf-8")
+        md_path = self.output_dir / f"完成报告_{ts}_{self.run_id}.md"
+        atomic_text(md_path, "\n".join(md))
 
-        json_path = self.output_dir / f"完成报告_{ts}.json"
-        json_path.write_text(
+        json_path = self.output_dir / f"完成报告_{ts}_{self.run_id}.json"
+        atomic_text(
+            json_path,
             json.dumps({
                 "course": self.course_name,
                 "start": self.start.strftime("%Y-%m-%d %H:%M:%S"),
                 "end": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "run_id": self.run_id,
                 "outcome": self.outcome,
                 "exit_code": self.exit_code,
                 "chapter_results": self.chapter_results,
                 "counts": c,
                 "rows": self.rows,
             }, ensure_ascii=False, indent=2),
-            encoding="utf-8",
         )
         self.log.info(f"完成报告: {md_path.resolve()}")
         self.log.info(f"汇总统计: 已完成 {c['done']} / 失败 {c['failed']} / 需人工 {c['manual']} / 跳过 {c['skipped']}")
         # 正常写完正式报告后，进行中快照就没有意义了（留着会让人误以为本轮没跑完）
         try:
-            self.progress_path.unlink()
-        except Exception:  # noqa: BLE001
-            pass
+            self.progress_path.unlink(missing_ok=True)
+        except OSError as exc:
+            self.log.warning("快照清理失败 [%s] %s", self.run_id, type(exc).__name__)
         return md_path, json_path

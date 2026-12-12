@@ -19,10 +19,11 @@
 """
 import difflib
 import json
-import os
 import re
 import time
 from pathlib import Path
+
+from .persistence import atomic_text, locked_update
 
 
 _PUNCT = "，。？！、；：“”‘’（）()[]【】.,?!/-—_·\\"
@@ -81,6 +82,7 @@ class QuestionBank:
         self.pool_file = Path(pool_file)
         self.entries = {}     # 归一化题干 -> {"answer","type","source"}
         self._new_records = []
+        self._purge_unverified = set()
         self._purged = set()  # 被平台判错、落盘时要从池文件里删掉的题干
         self._dirty = False
         self._load()
@@ -222,6 +224,7 @@ class QuestionBank:
         else:
             entry.update(rec)
         self._purged.discard(key)
+        self._purge_unverified.discard(key)
         self._new_records.append({**rec, "stem": stem, "ts": time.strftime("%Y-%m-%d %H:%M:%S")})
         self._dirty = True
 
@@ -249,27 +252,44 @@ class QuestionBank:
             removed = True
         if removed:
             self._purged.add(key)
+            if only_unverified:
+                self._purge_unverified.add(key)
         return removed
 
     def save_pool(self):
         if not self._new_records and not self._purged:
             return
         self.pool_file.parent.mkdir(parents=True, exist_ok=True)
-        existing = []
-        if self.pool_file.exists():
-            try:
-                data = json.loads(self.pool_file.read_text(encoding="utf-8"))
-                if isinstance(data, list):
-                    existing = data
-                elif isinstance(data, dict) and isinstance(data.get("questions"), list):
-                    existing = data["questions"]
-            except Exception:  # noqa: BLE001
-                existing = []
+        with locked_update(self.pool_file):
+            self._save_locked()
+
+    def _save_locked(self):
+        # Always reread under lock. Only a missing file is a new pool.
+        try:
+            data = json.loads(self.pool_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            data = []
+        if isinstance(data, dict) and "questions" in data:
+            existing = data["questions"]
+        elif isinstance(data, dict):
+            existing = []
+            for stem, value in data.items():
+                entry = value.copy() if isinstance(value, dict) else {"answer": value}
+                existing.append({**entry, "stem": stem})
+        else:
+            existing = data
+        if not isinstance(existing, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("stem"), str)
+            or not _norm(item["stem"]) or not isinstance(item.get("answer"), (str, int, float))
+            or item["answer"] == "" for item in existing
+        ):
+            raise ValueError("题库结构异常，已保留原文件及待保存记录")
         # 合并 + 按题干去重（同一题保留可信度最高、其次最新的一条），
         # 否则旧错答案会因"文件里先出现"而在重启后复活。
         if self._purged:
-            existing = [it for it in existing
-                        if isinstance(it, dict) and _norm(it.get("stem")) not in self._purged]
+            # A different writer may have verified this record since forget().
+            existing = [it for it in existing if _norm(it["stem"]) not in self._purged
+                        or (_norm(it["stem"]) in self._purge_unverified and it.get("source") in TRUSTED)]
         merged = {}
         for item in list(existing) + list(self._new_records):
             if not isinstance(item, dict):
@@ -288,12 +308,10 @@ class QuestionBank:
             if new_rank > old_rank or (new_rank == old_rank
                                        and str(item.get("ts") or "") >= str(old.get("ts") or "")):
                 merged[k] = item
-        tmp_path = self.pool_file.with_suffix(self.pool_file.suffix + ".tmp")
-        tmp_path.write_text(
-            json.dumps(list(merged.values()), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        os.replace(tmp_path, self.pool_file)
+        output = list(merged.values())
+        if isinstance(data, dict) and "questions" in data:
+            output = {**data, "questions": output}
+        atomic_text(self.pool_file, json.dumps(output, ensure_ascii=False, indent=2))
         purged = len(self._purged)
         self.log.info(f"题库已沉淀 {len(self._new_records)} 条 -> {self.pool_file.name}"
                       f"（去重后共 {len(merged)} 条）")
@@ -301,6 +319,7 @@ class QuestionBank:
             self.log.info(f"题库已清除 {purged} 条被平台判错的答案")
         self._new_records = []
         self._purged = set()
+        self._purge_unverified.clear()
         self._dirty = False
 
     @property

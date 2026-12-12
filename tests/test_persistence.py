@@ -1,5 +1,6 @@
 """Independent acceptance criteria for durable state and private output."""
 import json
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import logging
 import os
 from pathlib import Path
@@ -37,7 +38,6 @@ def test_replace_failure_keeps_original_and_retryable_changes(tmp_path):
     assert stems(path) == {"old", "new"}
 
 
-@known("F06", "preserve supported mapping records on save")
 def test_mapping_round_trip(tmp_path):
     path = tmp_path / "pool.json"
     path.write_text('{"previous":"A"}', encoding="utf-8")
@@ -49,7 +49,6 @@ def test_mapping_round_trip(tmp_path):
 
 
 @pytest.mark.parametrize("damaged", [False, True])
-@known("F06", "do not replace an unreadable pool with partial data")
 def test_unreadable_pool_preserves_bytes(tmp_path, damaged):
     path = tmp_path / "pool.json"
     before = b"{" if damaged else b'[{"stem":"previous","answer":"A"}]'
@@ -67,7 +66,6 @@ def test_unreadable_pool_preserves_bytes(tmp_path, damaged):
     require(path.read_bytes() == before, "unreadable input overwritten")
 
 
-@known("F06", "writers must not replace each other's temporary files")
 def test_controlled_writer_interleaving(tmp_path):
     path = tmp_path / "pool.json"
     a, b = bank_for(path), bank_for(path)
@@ -75,21 +73,26 @@ def test_controlled_writer_interleaving(tmp_path):
     b.record("second", "B", "single")
     original = os.replace
 
+    # Independent writer: a synchronous nested save cannot wait for its own outer lock.
+    jobs = []
     def interleave(source, target):
-        with patch.object(os, "replace", original):
-            b.save_pool()
+        if not jobs:
+            with patch.object(os, "replace", original):
+                jobs.append(worker.submit(b.save_pool))
+                try:
+                    jobs[0].result(timeout=0.4)
+                except FutureTimeout:
+                    pass  # The second writer should be waiting on the lock.
         original(source, target)
 
-    with patch.object(os, "replace", side_effect=interleave) as switch:
-        try:
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        with patch.object(os, "replace", side_effect=interleave) as switch:
             a.save_pool()
-        except FileNotFoundError:
-            pass
+        jobs[0].result(timeout=5)
     assert switch.called and path.exists()
     require(stems(path) == {"first", "second"}, f"surviving keys: {stems(path)}")
 
 
-@known("F08", "snapshot failure must be observable")
 def test_snapshot_failure(tmp_path):
     log = Mock()
     report = Report(tmp_path, "test", log)
@@ -104,7 +107,6 @@ def test_snapshot_failure(tmp_path):
 
 
 @pytest.mark.parametrize("kind", ["snapshot", "final"])
-@known("F08", "independent runs must retain their own reports")
 def test_same_second_reports(tmp_path, kind):
     a, b = [Report(tmp_path, name, Mock()) for name in ("a", "b")]
     b.start = a.start
@@ -167,3 +169,61 @@ def test_mask_final_exception_output(tmp_path, capsys):
             handler.close()
         logger.handlers[:] = handlers
         logger.setLevel(level)
+
+
+@pytest.mark.parametrize("raw", ["null", '{"questions":false}', '[{"stem":"only"}]'])
+def test_damaged_shapes_preserve_original(tmp_path, raw):
+    path = tmp_path / "pool.json"
+    path.write_text(raw, encoding="utf-8")
+    bank = bank_for(path)
+    bank.record("new", "A")
+    with pytest.raises(ValueError):
+        bank.save_pool()
+    assert path.read_text(encoding="utf-8") == raw
+
+
+def test_failed_snapshot_replace_keeps_last_and_retries(tmp_path):
+    report = Report(tmp_path, "sample", Mock())
+    report.add("one", "sample", "done")
+    before = report.progress_path.read_bytes()
+    with patch("os.replace", side_effect=PermissionError("busy")):
+        report.add("two", "sample", "manual")
+    assert report.progress_path.read_bytes() == before
+    report.add("three", "sample", "failed")
+    assert len(json.loads(report.progress_path.read_text(encoding="utf-8"))["rows"]) == 3
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_save_failure_leaves_snapshot(tmp_path):
+    report = Report(tmp_path, "sample", Mock())
+    report.add("one", "sample", "done")
+    with patch("os.replace", side_effect=PermissionError("busy")), pytest.raises(PermissionError):
+        report.write()
+    assert report.progress_path.exists()
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_stale_removal_preserves_newer_replacement(tmp_path):
+    path = tmp_path / "pool.json"
+    path.write_text('[{"stem":"one","answer":"A","source":"online"}]', encoding="utf8")
+    a, b = bank_for(path), bank_for(path)
+    assert a.forget("one")
+    b.record("one", "B", source="quiz_result")
+    b.save_pool()
+    a.save_pool()
+    assert stems(path) == {"one"}
+
+
+def test_failed_session_save_preserves_old_bytes(tmp_path):
+    from cxlab.browser import BrowserSession
+    from types import SimpleNamespace
+    obj = BrowserSession.__new__(BrowserSession)
+    obj.cfg = SimpleNamespace(state_dir=tmp_path)
+    obj.context, obj.log = Mock(), Mock()
+    obj.context.storage_state.return_value = {"cookies": [], "origins": []}
+    obj.state_file.write_text('{"previous":true}', encoding="utf-8")
+    with patch("os.replace", side_effect=PermissionError("busy")), pytest.raises(PermissionError):
+        obj.save_state()
+    assert json.loads(obj.state_file.read_text(encoding="utf-8")) == {"previous": True}
+    obj.save_state()
+    assert json.loads(obj.state_file.read_text(encoding="utf-8")) == {"cookies": [], "origins": []}

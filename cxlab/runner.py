@@ -83,6 +83,10 @@ class Runner:
         # 平台进度（以接口为准，供日志与报告对照）
         self.platform_done = 0
         self.platform_total = 0
+        self._course_index = 0
+        self._chapter_results = {}
+        self._unconfirmed = set()
+        self._cancelled = False
         self.done_this_run = []
         self.skipped_this_run = []      # 本次新完成的知识点标题
         self.failed_this_run = []    # 本次失败/需人工的标题
@@ -120,9 +124,25 @@ class Runner:
             if self.session is not None:
                 self._finish_step("关闭浏览器", self.session.close)
             if self.report is not None:
+                self.report.outcome = self._outcome()
+                self.report.exit_code = self.exit_code
+                self.report.chapter_results = list(self._chapter_results.values())
                 self._finish_step("写入报告", self.report.write)
-            log.info("运行结束 exit_code=%s", self.exit_code)
+            log.info("运行结束 exit_code=%s outcome=%s", self.exit_code, self._outcome())
         return self.exit_code or result
+
+    def _outcome(self):
+        if self.exit_code:
+            return {2: "safety_stop", 130: "interrupted"}.get(self.exit_code, "failed")
+        if self._cancelled:
+            return "cancelled"
+        if self.stop_reason:
+            return "stopped"
+        if getattr(self.args, "dry_run", False) or getattr(self.args, "list_courses", False):
+            return "preview"
+        if self.report and any(r["status"] in ("manual", "failed") for r in self.report.rows):
+            return "review"
+        return "finished"  # 进程结束，不能据此推断课程全部完成。
 
     def _finish_step(self, label, action):
         try:
@@ -194,11 +214,13 @@ class Runner:
             if self.interactive:
                 self._ask_lesson_strategy(courses)
                 if not self._confirm_plan(courses):
+                    self._cancelled = True
                     log.warning("用户取消执行，未做任何学习动作")
                     self.report.add("全局", "执行计划", "skipped", "用户在选择阶段取消")
                     return
             elif bool(cfg.safety.confirm_before_run):
                 if not self._confirm_plan(courses):
+                    self._cancelled = True
                     log.warning("用户取消执行")
                     self.report.add("全局", "执行计划", "skipped", "用户取消")
                     return
@@ -209,13 +231,20 @@ class Runner:
             log.info(f"本次将处理 {len(courses)} 门课程")
 
             for idx, course in enumerate(courses, 1):
+                self._course_index = idx
+                self.failed_chapters = []
+                self._chapters_cache = []
+                self.platform_done = self.platform_total = 0
+                self._unconfirmed.clear()
+                self.report.set_course(course.name if multi else "")
                 log.info("=" * 60)
                 log.info(f"课程 {idx}/{len(courses)}: {course.name}")
                 log.info("=" * 60)
                 try:
                     self.course = course_mod.enter_course(self.session, course, cfg, log)
-                    self.report.set_course(course.name if multi else "")
                     self.process_one_course()
+                    if self.stop_reason:
+                        break
                 except RiskControlStop as exc:
                     self.stop_reason = str(exc)
                     self.exit_code = 2
@@ -245,6 +274,7 @@ class Runner:
             log.warning("用户中断运行")
         except RiskControlStop as exc:
             self.exit_code = 2
+            self.stop_reason = str(exc)
             log.error(f"触发风控保护，已停止：{exc}")
             if self.report is not None:
                 self.report.add("全局", "风控中止", "manual", str(exc)[:120])
@@ -290,6 +320,8 @@ class Runner:
         scope = self.cfg.course.scope
         if scope in ("chapters", "both"):
             self.process_chapters()
+            if self.stop_reason:
+                return
         if getattr(self.args, "dry_run", False):
             if scope in ("task_center", "both"):
                 note = "试运行仅预览结构，不进入任务中心或执行任务"
@@ -850,6 +882,7 @@ class Runner:
                     break
                 # 会话健康检查：掉线则自动重登录，断网则等待恢复
                 if not self._ensure_session("章节循环"):
+                    self.stop_reason = "会话不可用"
                     log.error("会话不可用 → 暂停本轮（平台侧进度已保存，下次运行自动续跑）")
                     self.report.add(self.course.name, "会话中断", "manual",
                                     "掉线/断网未恢复，本轮暂停（已完成的不会重做）")
@@ -909,12 +942,15 @@ class Runner:
                 # 章节之间的最小间隔（带随机抖动）
                 self.humanizer.task_interval(int(cfg.safety.min_task_interval_s))
                 # 默认直接转人工；只有显式开启 local_repair 才尝试修复并重试一次。
-                if str(ch.id) in self._popup_wrong_ids or str(ch.id) in self._submit_blocked_ids:
+                if (str(ch.id) in self._popup_wrong_ids or str(ch.id) in self._submit_blocked_ids
+                        or str(ch.id) in self._unconfirmed):
                     continue
                 if status in ("manual", "failed"):
                     if self._try_local_repair(ch, "章节处理返回需人工/失败", self._last_chapter_note):
                         status = self.process_chapter(ch)
                         self.humanizer.task_interval(int(cfg.safety.min_task_interval_s))
+                        if str(ch.id) in self._unconfirmed:
+                            continue
 
                 # 处理完复核小圆：未变绿的记为需人工并在本轮末尾重试，但不中断整轮；
                 # 橙色 0 / 灰色未开放走专用跳过分支；--only 不做整课门控。
@@ -944,8 +980,8 @@ class Runner:
                     )
                     self.report.add(ch.title, "小圆门控", "manual",
                                     f"小圆未变绿且不是橙色 0（当前 {state}），本轮记为需人工并在末尾重试，不中断整轮")
-                    if ch.title not in self.failed_this_run:
-                        self.failed_this_run.append(ch.title)
+                    self._record_chapter(ch, "failed" if status == "failed" else "manual",
+                                         f"小圆门控未通过（{state}）")
                     if all(c.id != ch.id for c in self.failed_chapters):
                         self.failed_chapters.append(ch)
                     continue
@@ -954,6 +990,7 @@ class Runner:
             seen_ids, pending = set(), []
             for c in self.failed_chapters:
                 if (c.hint in (0, course_mod.LOCKED_HINT)
+                        or str(c.id) in self._unconfirmed
                         or str(c.id) in self._submit_blocked_ids
                         or str(c.id) in self._popup_wrong_ids
                         or c.id in seen_ids):
@@ -1788,6 +1825,20 @@ class Runner:
         note = f"{prefix} {len(results)}/{total} 个小任务点" + (f"；{detail}" if detail else "")
         return status, note, ctype
 
+    def _record_chapter(self, ch, status, note):
+        # 标题不是标识。事件仍按时间追加，汇总按课程序号和章节 ID 取最后一次。
+        if not hasattr(self, "_chapter_results"):
+            self._chapter_results = {}
+        index = getattr(self, "_course_index", 0)
+        self._chapter_results[index, str(ch.id)] = {
+            "course_index": index, "id": str(ch.id), "title": ch.title,
+            "status": status, "note": note,
+        }
+        results = self._chapter_results.values()
+        self.done_this_run = [r["title"] for r in results if r["status"] == "done"]
+        self.failed_this_run = [r["title"] for r in results
+                                if r["status"] in ("manual", "failed", "unknown")]
+
     def process_chapter(self, ch):
         try:
             return self._process_chapter(ch)
@@ -1795,8 +1846,7 @@ class Runner:
             self._last_chapter_note = str(exc)
             self.report.add(ch.title, "章节切换", "manual", self._last_chapter_note)
             self.log.warning(f"  {ch.title}：{self._last_chapter_note}")
-            if ch.title not in self.failed_this_run:
-                self.failed_this_run.append(ch.title)
+            self._record_chapter(ch, "manual", self._last_chapter_note)
             if all(c.id != ch.id for c in self.failed_chapters):
                 self.failed_chapters.append(ch)
             return "manual"
@@ -2142,10 +2192,21 @@ class Runner:
                     status = "done"
             elif hint == -1:
                 note += "；复核：平台显示橙色 0（无未完成任务点）"
+                if status == "done":
+                    status = "skipped"
             else:
                 note += f"；复核：平台仍显示 {hint} 个未完成"
                 if status == "done":
                     status = "failed"
+        elif status == "done":
+            status = "manual"
+            note += "；平台结果未确认，本轮不重复处理"
+            self._unconfirmed.add(str(ch.id))
+            self.failed_chapters = [c for c in self.failed_chapters if c.id != ch.id]
+        if hint is not None:
+            self._unconfirmed.discard(str(ch.id))
+        unconfirmed = str(ch.id) in self._unconfirmed
+        self._record_chapter(ch, "unknown" if unconfirmed else status, note)
         self._last_chapter_note = note
         self.report.add(ch.title, f"[{TYPE_LABEL.get(ctype, ctype)}] {ch.title[:50]}", status, note)
         log.info(f"  结果: {status} | {note}")
@@ -2153,16 +2214,11 @@ class Runner:
         self._placeholder_skip = bool(status == "skipped" and self._is_placeholder_note(note))
         # 明确区分"处理过了"和"平台已登记完成"，并刷新平台口径进度
         if status == "done":
-            # 汇总只保留最终状态：重试成功后移除首轮失败记录，且同标题不重复计数。
-            self.failed_this_run = [t for t in self.failed_this_run if t != ch.title]
-            if ch.title not in self.done_this_run:
-                self.done_this_run.append(ch.title)
             log.info("  ✔ 本知识点已完成（平台已登记）")
             self.failed_chapters = [c for c in self.failed_chapters if c.id != ch.id]
+        elif unconfirmed:
+            log.warning("  本知识点平台结果未确认，保留人工核对记录")
         elif status in ("failed", "manual"):
-            self.done_this_run = [t for t in self.done_this_run if t != ch.title]
-            if ch.title not in self.failed_this_run:
-                self.failed_this_run.append(ch.title)
             if all(c.id != ch.id for c in self.failed_chapters):
                 self.failed_chapters.append(ch)      # 进入重试队列，不会直接跳过
             label = "需人工" if status == "manual" else "未通过复核"
@@ -2172,6 +2228,8 @@ class Runner:
             else:
                 log.info("     → 已加入重试队列，本轮末尾会再试一次")
         self._refresh_platform_progress(self._chapters_cache or [ch], quiet=False)
+        if hint is not None or unconfirmed:
+            ch.hint = hint  # 本次复核优先，避免旧提示在外层生成矛盾的门控记录。
         return status
 
     @staticmethod

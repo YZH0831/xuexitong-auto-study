@@ -25,6 +25,9 @@ class Report:
         self.course_name = course_name or "未指定课程"
         self.log = log
         self.rows = []
+        self.outcome = "finished"
+        self.exit_code = 0
+        self.chapter_results = []
         self.start = datetime.now()
         self.current_course = ""
         # 进行中快照：进程被强制终止（休眠/关机/被杀，退出码 1073807364 那种）时
@@ -81,7 +84,8 @@ class Report:
             "",
             f"- 开始时间：{self.start.strftime('%Y-%m-%d %H:%M:%S')}",
             f"- 结束时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-            f"- 任务条目：{total}（已完成 {c['done']} / 失败 {c['failed']} / 需人工 {c['manual']} / 跳过 {c['skipped']}）",
+            f"- 运行结果：{self.outcome}（退出码 {self.exit_code}）",
+            f"- 事件条目：{total}（已完成 {c['done']} / 失败 {c['failed']} / 需人工 {c['manual']} / 跳过 {c['skipped']}）",
             "",
             "## 分章节明细",
             "",
@@ -122,6 +126,9 @@ class Report:
                 "course": self.course_name,
                 "start": self.start.strftime("%Y-%m-%d %H:%M:%S"),
                 "end": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "outcome": self.outcome,
+                "exit_code": self.exit_code,
+                "chapter_results": self.chapter_results,
                 "counts": c,
                 "rows": self.rows,
             }, ensure_ascii=False, indent=2),

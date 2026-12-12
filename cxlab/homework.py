@@ -232,8 +232,8 @@ def run_homework(session, cfg, log, popup, report, course=None):
                     break
             except Exception:  # noqa: BLE001
                 continue
-        status = "done" if submitted else "failed"
-        report.add("作业", title, status, "自动填写并提交" if submitted else "提交按钮未命中，需人工提交")
+        status = "manual" if submitted else "failed"
+        report.add("作业", title, status, "已点击提交，平台结果未确认" if submitted else "提交按钮未命中，需人工提交")
         log.info(f"  作业 {title} -> {status}")
         if is_new:
             session.close_page(target)

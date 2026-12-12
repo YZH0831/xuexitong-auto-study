@@ -158,6 +158,9 @@ def main() -> int:
             if stopping:
                 break
 
+            if rc in (2, 130):
+                log(f"收到保护停止或用户中断 rc={rc}，不再自动重启")
+                return rc
             if session_broken(t0):
                 fast = 0
                 wait = GAP_SESSION

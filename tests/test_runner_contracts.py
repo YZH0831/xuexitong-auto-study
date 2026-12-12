@@ -11,7 +11,7 @@ from cxlab.answers import QuestionBank
 from cxlab.config import ConfigError, parse_config
 from cxlab.popups import RiskControlStop
 from cxlab.report import Report
-from defects import known, require
+from defects import require
 
 
 @pytest.fixture
@@ -104,7 +104,6 @@ def test_verified_result_controls_report(app, monkeypatch, hint, outcome):
     assert ("sample" in app.failed_this_run) == (result == "failed")
 
 
-@known("F04", "unknown platform state must not be reported as registered")
 def test_unknown_is_never_reported_done(app, monkeypatch, caplog):
     prepare_chapter(app, monkeypatch, None)
     app.cfg.safety.retry_rounds = 0
@@ -125,7 +124,6 @@ def session(monkeypatch):
     return fake
 
 
-@known("F05", "retry queues belong to one course only")
 def test_retry_never_crosses_course(app, session, monkeypatch):
     a, b = (SimpleNamespace(name=name) for name in ("A", "B"))
     monkeypatch.setattr(course, "choose_courses", lambda *args: [a, b])
@@ -171,7 +169,11 @@ def test_run_exit_and_cleanup(app, session, monkeypatch, reason, code):
     session.close.assert_called_once()
     assert not app.report.progress_path.exists()
     [final] = app.report.output_dir.glob("*.json")
-    rows = json.loads(final.read_text(encoding="utf-8"))["rows"]
+    data = json.loads(final.read_text(encoding="utf-8"))
+    assert data["exit_code"] == (code or 0)
+    assert data["outcome"] == {"risk": "safety_stop", "cancel": "cancelled",
+                               "interrupt": "interrupted"}.get(reason, "failed")
+    rows = data["rows"]
     assert not any(row["status"] == "done" for row in rows)
     if reason == "cancel":
         assert any("取消" in row["note"] for row in rows)
@@ -305,3 +307,45 @@ def test_init_after_context_never_saves_partial_state(app, monkeypatch):
     ctx.close.assert_called_once()
     child.close.assert_called_once()
     driver.stop.assert_called_once()
+
+
+def test_same_title_and_retry_are_counted_by_identity(app, monkeypatch):
+    prepare_chapter(app, monkeypatch, 0)
+    a = course.Chapter("a", "same", None, 1)
+    b = course.Chapter("b", "same", None, 1)
+    assert app.process_chapter(a) == "done"
+    app._verify_chapter = lambda *a, **kw: 1
+    assert app.process_chapter(b) == "failed"
+    assert app.done_this_run == ["same"] and app.failed_this_run == ["same"]
+    app._verify_chapter = lambda *a, **kw: 0
+    assert app.process_chapter(b) == "done"
+    assert app.done_this_run == ["same", "same"] and not app.failed_this_run
+    assert a.hint == b.hint == 0
+
+
+def test_unconfirmed_result_does_not_repeat_side_effects(app, monkeypatch):
+    prepare_chapter(app, monkeypatch, None)
+    app.cfg.safety.retry_rounds = 2
+    work = Mock(return_value=("done", "attempted", "video"))
+    app._process_attachment_cards = work
+    app._run_rounds([course.Chapter("x", "sample", None, 1)])
+    assert work.call_count == 1
+    assert not app.done_this_run and not app.failed_chapters
+    row = app.report.rows[-1]
+    assert row["status"] == "manual" and "未确认" in row["note"]
+
+
+def test_homework_click_is_not_confirmation(app, monkeypatch):
+    app.cfg.homework.mode = "auto"
+    page, item = Mock(), Mock()
+    item.inner_text.return_value = "fixture 未提交"
+    page.url = "https://fixture.invalid/work/"
+    page.query_selector_all.return_value = [item]
+    session = Mock(page=page)
+    session.click_capture.return_value = (page, False)
+    monkeypatch.setattr(course, "all_frames", lambda current: [page])
+    monkeypatch.setattr(homework.time, "sleep", lambda *_: None)
+    report = Report(app.cfg.output_dir, "fixture", app.log)
+    homework.run_homework(session, app.cfg, app.log, Mock(), report)
+    assert page.query_selector.return_value.click.called
+    assert report.rows[-1]["status"] == "manual" and "未确认" in report.rows[-1]["note"]

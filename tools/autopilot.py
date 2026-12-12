@@ -11,7 +11,7 @@
     删除项目根目录下的 STOP.autopilot 文件，或 Ctrl+C
 
 规则：
-    - 跑完（日志含"运行结束"且无中断特征）→ 弹窗告知并退出
+    - 本轮正常结束且平台进度已满时通知完成，保护停止与用户中断禁止重启
     - 中断（TargetClosed / 连接断开 / 异常退出）→ 等 delay 秒后重启
     - 连续 max_restarts 次重启，或连续 4 次进度不涨 → 弹窗告警并退出
 """
@@ -95,6 +95,7 @@ def main():
             log("检测到 STOP.autopilot，守护退出")
             return 0
         log(f"启动主程序（第 {restarts + 1} 次）")
+        previous = set(LOG_DIR.glob("run_*.log"))
         try:
             code = subprocess.call([str(PY), "main.py", "--config", "config.yaml",
                                     "--select", a.select], cwd=str(ROOT))
@@ -103,11 +104,15 @@ def main():
             return 0
         except Exception as exc:  # noqa: BLE001
             log(f"启动失败: {exc}")
-            code = 0
+            return 1
 
-        lg = latest_log()
+        if code in (2, 130):
+            log(f"保护性停止或用户中断 code={code}，不再自动重启")
+            return code
+        new_logs = set(LOG_DIR.glob("run_*.log")) - previous
+        lg = next(iter(new_logs)) if len(new_logs) == 1 else None
         if lg is None:
-            log("没有找到运行日志，退出")
+            log("未能唯一定位本轮日志，退出")
             return 1
         txt = read_tail(lg)
         done, total = progress_of(lg)
@@ -116,14 +121,16 @@ def main():
 
         log(f"主程序退出 code={code} | 进度 {done}/{total} | 中断特征={interrupted} | 正常结束={finished}")
 
-        if finished and not interrupted:
-            popup("【任务完成】刷课已跑完",
-                  f"平台进度：{done}/{total}\n\n已正常结束，无需人工处理。\n"
-                  f"（守护进程退出）", MB_ICONINFO)
-            return 0
-        if total > 0 and done >= total:
-            popup("【任务完成】全部任务点已完成",
-                  f"平台进度：{done}/{total}", MB_ICONINFO)
+        if code and finished and not interrupted:
+            popup("【运行异常】主程序退出", f"退出码 {code}，请查看本轮日志。")
+            return code
+        if code == 0 and finished and not interrupted:
+            if "outcome=cancelled" in txt or "outcome=preview" in txt:
+                log("本轮取消或仅预览，守护退出")
+            elif ("outcome=finished" in txt and total > 0 and done == total):
+                popup("【任务完成】平台进度已满", f"平台进度：{done}/{total}", MB_ICONINFO)
+            else:
+                popup("【运行结束】请核对报告", "当前日志无法确认全部完成，请查看本轮报告。")
             return 0
 
         # 中断 → 判断是"偶发"还是"反复原地打转"

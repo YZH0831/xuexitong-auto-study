@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from cxlab import run_activity
-from defects import known, require
+from defects import require
 from offline import ROOT
 from tools import autopilot, web_ui
 
@@ -65,7 +65,6 @@ def test_actual_console_mutex_excludes_competitor(monkeypatch):
     assert claim() == b"1"
 
 
-@known("F15", "unlocked truncated run record is never reclaimed")
 def test_discard_abandoned_incomplete_record(tmp_path):
     path = tmp_path / "state/active_runs/partial.json"
     path.parent.mkdir(parents=True)
@@ -74,7 +73,6 @@ def test_discard_abandoned_incomplete_record(tmp_path):
     require(not path.exists(), "abandoned run record remains")
 
 
-@known("F12", "a failure exit must not display completion")
 def test_watcher_checks_exit_status(tmp_path, monkeypatch):
     (tmp_path / "run_fixture.log").write_text("登录失败\n运行结束\n", encoding="utf-8")
     monkeypatch.setattr(autopilot, "LOG_DIR", tmp_path)
@@ -87,3 +85,61 @@ def test_watcher_checks_exit_status(tmp_path, monkeypatch):
     rc = autopilot.main()
     assert child.called
     require(rc != 0 and "任务完成" not in str(popup.call_args_list), "child=1 reported complete")
+
+
+@pytest.mark.parametrize("code", [2, 130])
+def test_supervisors_obey_stop(tmp_path, monkeypatch, code):
+    from tools import keepalive
+    import ctypes
+    monkeypatch.setattr(sys, "argv", ["autopilot", "--max-restarts", "0"])
+    monkeypatch.setattr(autopilot, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(autopilot, "STOP_FILE", tmp_path / "stop")
+    popup = Mock()
+    monkeypatch.setattr(autopilot, "popup", popup)
+    def run(*args, **kwargs):
+        (tmp_path / "run_fixture.log").write_text("运行结束", encoding="utf-8")
+        return code
+    monkeypatch.setattr(autopilot.subprocess, "call", run)
+    assert autopilot.main() == code
+    assert "任务完成" not in str(popup.call_args_list)
+    monkeypatch.setattr(keepalive, "STOP_FILE", tmp_path / "stop")
+    monkeypatch.setattr(keepalive, "PY", ROOT / "main.py")
+    monkeypatch.setattr(keepalive, "single_instance", lambda: True)
+    monkeypatch.setattr(keepalive, "log", Mock())
+    monkeypatch.setattr(keepalive, "session_broken", lambda *_: False)
+    monkeypatch.setattr(ctypes, "windll", Mock(), raising=False)
+    child = Mock()
+    child.poll.return_value = code
+    monkeypatch.setattr(keepalive.subprocess, "Popen", Mock(return_value=child))
+    wait = Mock(return_value=True)
+    monkeypatch.setattr(keepalive, "wait_until", wait)
+    assert keepalive.main() == code
+    wait.assert_not_called()
+
+
+def test_locked_incomplete_record_is_kept(tmp_path):
+    path = tmp_path / "state/active_runs/partial.json"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\0")
+    with path.open("r+b", buffering=0) as f:
+        assert run_activity._try_lock(f)
+        assert not run_activity.active_runs(tmp_path)
+        assert path.exists()
+
+
+@pytest.mark.parametrize("code, outcome, complete", [
+    (1, "failed", False), (0, "cancelled", False), (0, "review", False), (0, "finished", True),
+])
+def test_watcher_requires_fresh_matching_success(tmp_path, monkeypatch, code, outcome, complete):
+    monkeypatch.setattr(sys, "argv", ["autopilot", "--max-restarts", "0"])
+    monkeypatch.setattr(autopilot, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(autopilot, "STOP_FILE", tmp_path / "stop")
+    def run(*args, **kwargs):
+        (tmp_path / "run_new.log").write_text(
+            f"平台进度：已完成任务点 2/2\n运行结束 exit_code={code} outcome={outcome}\n", encoding="utf8")
+        return code
+    popup = Mock()
+    monkeypatch.setattr(autopilot.subprocess, "call", run)
+    monkeypatch.setattr(autopilot, "popup", popup)
+    assert autopilot.main() == code
+    assert ("任务完成" in str(popup.call_args_list)) == complete

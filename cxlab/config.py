@@ -264,6 +264,8 @@ def parse_config(text, *, allow_empty=True):
         raise ConfigError("account.login_method 必须是 qr 或 password")
     if cfg.course.scope not in ("chapters", "task_center", "both"):
         raise ConfigError("course.scope 必须是 chapters、task_center 或 both")
+    if cfg.homework.mode not in ("manual", "auto"):
+        raise ConfigError("homework.mode 必须是 manual 或 auto")
     if cfg.quiz.on_unknown not in ("pause", "skip", "submit_blank"):
         raise ConfigError("quiz.on_unknown 应为 skip，兼容旧配置值 pause 和 submit_blank")
     cfg.quiz.on_unknown = "skip"

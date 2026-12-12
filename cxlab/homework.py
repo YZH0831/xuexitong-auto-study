@@ -80,7 +80,7 @@ def _open_work_list_by_url(session, course, log):
 
 def run_homework(session, cfg, log, popup, report, course=None):
     page = session.page
-    if cfg.homework.mode == "manual":
+    if cfg.homework.mode != "auto":
         log.info("作业处理模式=manual：仅列出未提交作业，由人工完成")
     else:
         log.info("作业处理模式=auto：将按配置的 answer_text 自动填写并提交")
@@ -188,7 +188,7 @@ def run_homework(session, cfg, log, popup, report, course=None):
         target.wait_for_timeout(3000)
         popup.tick(target)
 
-        if cfg.homework.mode == "manual":
+        if cfg.homework.mode != "auto":
             report.add("作业", title, "manual", "已打开作业页，等待人工完成")
             log.info(f"  作业已打开待人工处理: {title}")
             continue

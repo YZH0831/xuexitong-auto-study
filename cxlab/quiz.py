@@ -7,7 +7,7 @@ from . import reasoning
 import time
 
 from .llm_answer import LLMAnswer
-from .popups import DIALOG_SELECTORS, unanswered_prompt
+from .popups import DIALOG_SELECTORS, RiskControlStop, unanswered_prompt
 from .tiku import Tiku
 
 # 题目容器选择器（按优先级）：注意不要放 .Zy_TItle（那是题目标题 div，
@@ -1167,6 +1167,8 @@ def run_quiz(session, cfg, log, page, popup, bank, online=None, humanizer=None):
     _wait(page, 2500)
     try:
         popup.tick(page)
+    except RiskControlStop:
+        raise
     except Exception:  # noqa: BLE001
         pass
     questions = extract_questions(page, log)

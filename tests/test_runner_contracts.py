@@ -26,7 +26,6 @@ def app(tmp_path):
 
 
 @pytest.mark.parametrize("scope", ["chapters", "task_center", "both"])
-@known("F01", "dry-run must not dispatch active work")
 def test_dry_run_never_dispatches_work(app, scope, monkeypatch):
     app.cfg.course.scope = scope
     app.args.dry_run = True
@@ -46,7 +45,6 @@ def test_reject_malformed_config(bad):
         parse_config(bad)
 
 
-@known("F01", "an unknown mode must not select automatic submission")
 def test_reject_unknown_homework_mode():
     try:
         cfg = parse_config("homework: {mode: manuall}")
@@ -66,7 +64,6 @@ def test_browser_settings_checked_before_launch(value):
             and cfg.browser.window_width > 0, "unsafe browser scalar accepted")
 
 
-@known("F03", "stop signal must reach the runner")
 def test_quiz_stop_precedes_parsing(app, monkeypatch):
     popup = Mock()
     popup.tick.side_effect = RiskControlStop("fixture stop")
@@ -223,3 +220,55 @@ def test_close_remaining_resources():
     obj.close()
     obj.context.close.assert_called_once()
     require(obj.browser.close.call_count == obj.pw.stop.call_count == 1, "driver not stopped")
+
+
+@pytest.mark.parametrize("scope", ["chapters", "task_center", "both"])
+def test_real_dispatch_keeps_selected_scope(app, scope, monkeypatch):
+    app.cfg.course.scope = scope
+    app.course = SimpleNamespace(url="")
+    visited = []
+    app.process_chapters = lambda: visited.append("chapters")
+    app.process_task_center = lambda: visited.append("center")
+    monkeypatch.setattr(homework, "run_homework", lambda *a: visited.append("homework"))
+    app.process_one_course()
+    assert visited == {"chapters": ["chapters", "homework"], "task_center": ["center"],
+                       "both": ["chapters", "center", "homework"]}[scope]
+
+
+@pytest.mark.parametrize("route", ["card", "preview", "center"])
+def test_stop_reaches_run_and_prevents_next_course(app, session, monkeypatch, route):
+    courses = [SimpleNamespace(name=name, url="") for name in ("A", "B")]
+    monkeypatch.setattr(course, "choose_courses", lambda *a: courses)
+    visited = []
+    def enter(session, card, *args):
+        visited.append(card.name)
+        return card
+    monkeypatch.setattr(course, "enter_course", enter)
+    fault = Mock(side_effect=RiskControlStop("protective stop"))
+    ch = course.Chapter("a", "sample", None, 1)
+    if route == "preview":
+        app.args.dry_run = True
+        app._open_chapter = fault
+        app.process_chapters = lambda: app._dry_run_chapters([ch])
+    elif route == "card":
+        app._handle_live = lambda *a, **kw: None
+        app._placeholder_note = lambda cards: None
+        app._ensure_session = lambda *a: True
+        app._handle_quiz = fault
+        app.process_chapters = lambda: app._handle_card(session.page, None, "quiz", ch)
+        monkeypatch.setattr(homework, "run_homework", Mock())
+        monkeypatch.setattr(runner.Humanizer, "scroll", Mock())
+    else:
+        app.cfg.course.scope = "task_center"
+        session.page.url = "https://fixture.invalid/"
+        app.cfg.popup.auto_close = False
+        session.click_capture.return_value = (session.page, False)
+        app._first_actionable_card = Mock(side_effect=[object(), None])
+        app._card_title = lambda card: "task"
+        monkeypatch.setattr(course, "guess_type", lambda title: "quiz")
+        monkeypatch.setattr(quiz, "run_quiz", fault)
+    assert app.run() == 2
+    assert visited == ["A"] and fault.call_count == 1
+    session.close.assert_called_once()
+    assert any(r["status"] == "manual" and "protective stop" in r["note"]
+               for r in app.report.rows)

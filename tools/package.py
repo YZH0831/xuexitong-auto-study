@@ -37,7 +37,7 @@ INCLUDE_FILES = REQUIRED_FILES + [
     "setup.bat", "start.bat", "webui.bat", "SetDeepSeekKey.bat", "SetTiku.bat",
     "run.bat", "run_dry.bat", "publish.bat", "setup.sh", "start.sh",
     "README.md", "CHANGELOG.md", "LICENSE", ".gitignore",
-    "data/font_map_table.json", "data/answers.json",
+    "data/font_map_table.json",
 ]
 # 永远排除
 EXCLUDE_NAMES = {"__pycache__", ".venv", ".git", "dist", "build", "node_modules"}

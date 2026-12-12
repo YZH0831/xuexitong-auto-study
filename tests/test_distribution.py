@@ -78,7 +78,6 @@ def test_missing_required_module_fails(package_root):
     run(package_root, sys.executable, "tools/package.py", expected=2)
 
 
-@known("F02", "the private answers file must never enter a ZIP")
 def test_untracked_answers_excluded(package_root):
     relative = "data/answers.json"
     (package_root / relative).write_text("[]", encoding="utf-8")

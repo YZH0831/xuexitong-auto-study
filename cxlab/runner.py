@@ -275,6 +275,13 @@ class Runner:
         scope = self.cfg.course.scope
         if scope in ("chapters", "both"):
             self.process_chapters()
+        if getattr(self.args, "dry_run", False):
+            if scope in ("task_center", "both"):
+                note = "试运行仅预览结构，不进入任务中心或执行任务"
+                self.log.info(note)
+                if self.report is not None:
+                    self.report.add("任务中心", "试运行", "skipped", note)
+            return
         if scope in ("task_center", "both"):
             self.process_task_center()
         if scope in ("chapters", "both"):
@@ -870,6 +877,8 @@ class Runner:
                 self.humanizer.scroll(self.session.page)
                 try:
                     status = self.process_chapter(ch)
+                except RiskControlStop:
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     if not _is_browser_gone(exc):
                         raise
@@ -973,6 +982,8 @@ class Runner:
                         print("   iframe:", s[:110])
                     course_mod.dump_structure(cards, f"{cfg.output_dir}/structure_cards_example.txt", log)
                 course_mod.dump_structure(page, f"{cfg.output_dir}/structure_page_example.txt", log)
+            except RiskControlStop:
+                raise
             except Exception as exc:  # noqa: BLE001
                 log.warning(f"示例结构导出失败: {exc}")
         print("\n确认清单无误后去掉 --dry-run 正式运行。")
@@ -1674,6 +1685,8 @@ class Runner:
                         page_i, cards_i = self._open_chapter(ch)
                         fresh = course_mod.card_jobs(cards_i)
                         job = next((x for x in fresh if x["jobid"] == target_id), None)
+                    except RiskControlStop:
+                        raise
                     except Exception:  # noqa: BLE001
                         job = None
                     if job is None or job["passed"]:
@@ -2552,6 +2565,8 @@ class Runner:
             return "manual", "无法识别任务点类型（结构可能更新）"
         except TimeoutError as exc:
             return "manual", str(exc)[:100]
+        except RiskControlStop:
+            raise
         except Exception as exc:  # noqa: BLE001
             log.exception("任务点处理异常")
             return "failed", f"异常: {str(exc)[:100]}"
@@ -2814,6 +2829,8 @@ class Runner:
                         return self._run_quiz(
                             target, ch,
                         )
+                except RiskControlStop:
+                    raise
                 except Exception:  # noqa: BLE001
                     continue
         return "manual", "未找到答题入口，请人工打开该章节测验"
@@ -2962,6 +2979,8 @@ class Runner:
                     status, note = quiz_mod.run_quiz(self.session, cfg, log, task_page, self.popup, self.bank)
                 else:
                     status, note = "manual", "未能判断任务点类型，请人工处理"
+            except RiskControlStop:
+                raise
             except Exception as exc:  # noqa: BLE001
                 status, note = "failed", f"异常: {str(exc)[:100]}"
             self.report.add("任务中心", f"[{TYPE_LABEL.get(ptype, ptype)}] {title[:50]}", status, note)

@@ -14,13 +14,13 @@ import argparse
 import os
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from cxlab.version import __version__          # noqa: E402
 
 DIST = ROOT / "dist"
 NAME = "chaoxing-auto-study"
@@ -29,43 +29,49 @@ NAME = "chaoxing-auto-study"
 INCLUDE_DIRS = ["cxlab", "tools", "tests", "docs", ".githooks", ".github"]
 # 启动所需文件在工作区新增后也要能打包，避免把同目录的本地文件一起收进来。
 REQUIRED_FILES = [
-    "cxlab/__init__.py", "cxlab/run_activity.py", "main.py", "requirements.txt", "config.example.yaml",
+    "main.py", "requirements.txt", "config.example.yaml", "data/font_map_table.json",
     "tools/create_desktop_shortcut.py", "tools/windows_console_window.py", "VERSION",
-]
-# 文件白名单
-INCLUDE_FILES = REQUIRED_FILES + [
+    "tools/web_ui.py", "tools/web_ui.html", "tools/check_secrets.py", "tools/package.py",
+    "tools/doctor.py", "tools/set_key_gui.py", "tools/tiku_gui.py",
     "setup.bat", "start.bat", "webui.bat", "SetDeepSeekKey.bat", "SetTiku.bat",
-    "run.bat", "run_dry.bat", "publish.bat", "setup.sh", "start.sh",
+    "run.bat", "run_dry.bat",
+] + ["cxlab/" + name + ".py" for name in (
+    "__init__ answers backup browser config course document font_decoder homework humanize "
+    "llm_answer local_repair login logutil online_answer persistence popups quiz reasoning "
+    "report run_activity runner secret tiku version video"
+).split()]
+MANIFEST = "DISTRIBUTION-FILES.txt"
+INCLUDE_FILES = REQUIRED_FILES + [
+    "publish.bat", "setup.sh", "start.sh",
     "README.md", "CHANGELOG.md", "LICENSE", ".gitignore",
-    "data/font_map_table.json",
 ]
 # 永远排除
 EXCLUDE_NAMES = {"__pycache__", ".venv", ".git", "dist", "build", "node_modules"}
 EXCLUDE_SUFFIX = {".pyc", ".pyo", ".log", ".zip", ".bak", ".err"}
 
 
-def _git_tracked():
-    """git 跟踪的文件集合；不在 git 仓库里（如解压后的分发包）返回 None。"""
-    if not (ROOT / ".git").exists():
-        return None
-    try:
-        r = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT,
-                           capture_output=True, text=True, timeout=30)
-        if r.returncode != 0:
-            return None
-        return {x for x in r.stdout.split("\0") if x}
-    except (OSError, subprocess.SubprocessError):
-        return None
+def _allowed_paths():
+    if (ROOT / ".git").exists():
+        result = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT,
+                                capture_output=True, check=True, timeout=30)
+        return set(result.stdout.decode("utf-8").split("\0"))
+    manifest = ROOT / MANIFEST
+    if manifest.is_file() and not manifest.is_symlink():
+        return set(manifest.read_text(encoding="utf-8").splitlines())
+    print("  ! 无 Git 或分发清单，只收显式列出的文件")
+    return set(INCLUDE_FILES)
+
+
+def _safe_file(path):
+    return path.is_file() and not path.is_symlink() and path.resolve() == path
 
 
 def collect():
-    tracked = _git_tracked()
-    if tracked is None:
-        print("  ! 未检测到 git 仓库，改用扩展名/命名规则排除私人文件")
+    tracked = _allowed_paths()
     files = []
     for f in INCLUDE_FILES:
         p = ROOT / f
-        if p.exists():
+        if _safe_file(p):
             files.append(p)
         else:
             print(f"  ! 缺少 {f}（跳过）")
@@ -74,7 +80,11 @@ def collect():
         if not base.exists():
             continue
         for p in base.rglob("*"):
-            if not p.is_file():
+            if p.relative_to(ROOT).as_posix() not in tracked or not _safe_file(p):
+                continue
+            if (p.name.lower().startswith("config.yaml")
+                    or p.name.lower() in {"answers.json", "question_pool.json", ".env", "storage_state.json"}
+                    or p.suffix.lower() in {".webbak", ".lock", ".key", ".pem", ".tmp"}):
                 continue
             if any(part in EXCLUDE_NAMES for part in p.parts):
                 continue
@@ -86,10 +96,6 @@ def collect():
             # 私人笔记（.gitignore 里的 *.local.md 等）：不进包，双保险
             if ".local." in p.name or p.suffix in {".local", ".private"}:
                 continue
-            # 有 git 时以「被跟踪」为准，.gitignore 里的私人文件自动排除
-            if tracked is not None:
-                if p.relative_to(ROOT).as_posix() not in tracked:
-                    continue
             files.append(p)
     return sorted(set(files))
 
@@ -99,6 +105,12 @@ def main():
     ap.add_argument("--list", action="store_true", help="只列出文件，不打包")
     args = ap.parse_args()
 
+    missing = [name for name in REQUIRED_FILES
+               if not _safe_file(ROOT / name) or not (ROOT / name).stat().st_size]
+    if missing:
+        print(f"✘ 缺少必需文件或文件为空 {missing}")
+        return 2
+    from cxlab.version import __version__
     print("① 密钥扫描 …")
     r = subprocess.run([sys.executable, str(ROOT / "tools" / "check_secrets.py")],
                        cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace",
@@ -109,9 +121,11 @@ def main():
         print("✘ 扫描未通过，已终止打包。")
         return 1
 
-    if not args.list:
-        (ROOT / "VERSION").write_bytes(f"{__version__}\n".encode("utf-8"))
-    files = collect()
+    try:
+        files = collect()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"✘ 无法确认分发清单 {type(exc).__name__}")
+        return 2
     print(f"② 收集文件：{len(files)} 个")
     if args.list:
         for p in files:
@@ -121,24 +135,31 @@ def main():
     DIST.mkdir(exist_ok=True)
     out = DIST / f"{NAME}-v{__version__}.zip"
     top = f"{NAME}-v{__version__}"
-    total = 0
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for p in files:
-            rel = p.relative_to(ROOT).as_posix()
-            z.write(p, f"{top}/{rel}")
-            total += p.stat().st_size
-    # 自检：分发包必须完整可运行（曾因 "_" 排除规则漏掉全部 __init__.py）
-    with zipfile.ZipFile(out) as z:
-        names = z.namelist()
-        missing = [path for path in REQUIRED_FILES if f"{top}/{path}" not in names]
-        # 私人笔记绝不能进包（曾因 rglob 绕过 .gitignore 而泄露开发日志）
-        leaked = [n for n in names if ".local." in n or "DEVLOG" in n]
-    if missing:
-        print(f"✘ 自检失败：分发包缺文件 {missing}")
-        return 2
-    if leaked:
-        print(f"✘ 自检失败：分发包含私人笔记 {leaked}")
-        return 3
+    entries = [p.relative_to(ROOT).as_posix() for p in files]
+    with tempfile.NamedTemporaryFile(dir=DIST, suffix=".tmp", delete=False) as tmp:
+        pending = Path(tmp.name)
+    try:
+        with zipfile.ZipFile(pending, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+            for path, rel in zip(files, entries):
+                if rel == "VERSION":
+                    z.writestr(f"{top}/{rel}", f"{__version__}\n")
+                else:
+                    z.write(path, f"{top}/{rel}")
+            z.writestr(f"{top}/{MANIFEST}", "\n".join(entries) + "\n")
+        with zipfile.ZipFile(pending) as z:
+            names = set(z.namelist())
+            total = sum(item.file_size for item in z.infolist())
+            if z.testzip() or any(f"{top}/{name}" not in names for name in REQUIRED_FILES):
+                print("✘ 分发包损坏或缺少必要文件")
+                return 2
+            if any(".local." in n or "DEVLOG" in n or n.startswith(
+                    (f"{top}/data/answers.json", f"{top}/data/question_pool.json",
+                     f"{top}/config.yaml")) for n in names):
+                print("✘ 自检失败，分发包含私人文件")
+                return 3
+        pending.replace(out)
+    finally:
+        pending.unlink(missing_ok=True)
 
     print(f"③ 完成：{out}")
     print(f"   原始 {total/1024/1024:.1f} MB → 压缩后 {out.stat().st_size/1024/1024:.1f} MB")

@@ -24,15 +24,21 @@ all tests/test_console_polling.py::LogTailTests::test_handler_revision_and_probe
 all tests/test_console_polling.py::LogTailTests::test_pollers_share_a_cache_and_skip_unchanged_payloads
 all tests/test_console_polling.py::LogTailTests::test_read_during_write_is_retried_on_next_poll
 all tests/test_console_polling.py::LogTailTests::test_replacement_invalidates_the_tail_with_same_size_and_mtime
+all tests/test_distribution.py::test_failed_package_does_not_overwrite_good_zip[cxlab/runner.py]
+all tests/test_distribution.py::test_failed_package_does_not_overwrite_good_zip[start.bat]
+all tests/test_distribution.py::test_failed_package_does_not_overwrite_good_zip[tools/web_ui.html]
 all tests/test_distribution.py::test_missing_console_entry[tools/web_ui.html]
 all tests/test_distribution.py::test_missing_console_entry[tools/web_ui.py]
 all tests/test_distribution.py::test_missing_console_entry[webui.bat]
 all tests/test_distribution.py::test_missing_required_module_fails
 all tests/test_distribution.py::test_plain_backup_is_detected
+all tests/test_distribution.py::test_repacking_does_not_collect_local_files
+all tests/test_distribution.py::test_staged_private_file_is_rejected
 all tests/test_distribution.py::test_staged_sensitive_field[\u4e2d\u6587.txt]
 all tests/test_distribution.py::test_staged_sensitive_field[index.txt]
 all tests/test_distribution.py::test_untracked_answers_excluded
 all tests/test_distribution.py::test_web_backup_ignored
+all tests/test_distribution.py::test_web_backup_scan_and_staged_inverse
 all tests/test_distribution.py::test_zip_entries_and_private_exclusions
 all tests/test_isolation.py::test_forbidden_operation[child]
 all tests/test_isolation.py::test_forbidden_operation[config]
@@ -84,33 +90,63 @@ all tests/test_no_spurious_browser.py::OwnershipTests::test_actual_foreground_ha
 all tests/test_no_spurious_browser.py::OwnershipTests::test_denied_foreground_restores_and_flashes_without_reporting_success
 all tests/test_no_spurious_browser.py::OwnershipTests::test_matching_title_alone_is_insufficient_without_profile_owner
 all tests/test_no_spurious_browser.py::OwnershipTests::test_same_title_window_from_a_different_profile_is_skipped
+all tests/test_persistence.py::test_backup_failure_prevents_main_write
+all tests/test_persistence.py::test_backup_inline_nested_multiline_and_comments
 all tests/test_persistence.py::test_backup_removes_sensitive_marker[tiku]
 all tests/test_persistence.py::test_backup_removes_sensitive_marker[web]
 all tests/test_persistence.py::test_controlled_writer_interleaving
+all tests/test_persistence.py::test_damaged_shapes_preserve_original[[{"stem":"only"}]]
+all tests/test_persistence.py::test_damaged_shapes_preserve_original[null]
+all tests/test_persistence.py::test_damaged_shapes_preserve_original[{"questions":false}]
+all tests/test_persistence.py::test_failed_session_save_preserves_old_bytes
+all tests/test_persistence.py::test_failed_snapshot_replace_keeps_last_and_retries
+all tests/test_persistence.py::test_gui_without_yaml_scrubs_or_refuses_ambiguous_syntax
 all tests/test_persistence.py::test_mapping_round_trip
 all tests/test_persistence.py::test_mask_final_exception_output
 all tests/test_persistence.py::test_replace_failure_keeps_original_and_retryable_changes
 all tests/test_persistence.py::test_same_second_reports[final]
 all tests/test_persistence.py::test_same_second_reports[snapshot]
+all tests/test_persistence.py::test_save_failure_leaves_snapshot
 all tests/test_persistence.py::test_snapshot_failure
+all tests/test_persistence.py::test_stale_removal_preserves_newer_replacement
 all tests/test_persistence.py::test_unreadable_pool_preserves_bytes[False]
 all tests/test_persistence.py::test_unreadable_pool_preserves_bytes[True]
 windows tests/test_run_activity.py::test_actual_console_mutex_excludes_competitor
 all tests/test_run_activity.py::test_discard_abandoned_incomplete_record
 all tests/test_run_activity.py::test_file_lock_excludes_second_process
+all tests/test_run_activity.py::test_locked_incomplete_record_is_kept
 all tests/test_run_activity.py::test_registered_run_releases_even_on_interrupt
+all tests/test_run_activity.py::test_supervisors_obey_stop[130]
+all tests/test_run_activity.py::test_supervisors_obey_stop[2]
+all tests/test_run_activity.py::test_two_process_pool_saves_merge
 all tests/test_run_activity.py::test_watcher_checks_exit_status
+all tests/test_run_activity.py::test_watcher_requires_fresh_matching_success[0-cancelled-False]
+all tests/test_run_activity.py::test_watcher_requires_fresh_matching_success[0-finished-True]
+all tests/test_run_activity.py::test_watcher_requires_fresh_matching_success[0-review-False]
+all tests/test_run_activity.py::test_watcher_requires_fresh_matching_success[1-failed-False]
+all tests/test_runner_contracts.py::test_bad_browser_values[headless: []]
+all tests/test_runner_contracts.py::test_bad_browser_values[page_timeout_ms: bad]
+all tests/test_runner_contracts.py::test_bad_browser_values[slow_mo: -1]
+all tests/test_runner_contracts.py::test_bad_browser_values[window_height: -1]
+all tests/test_runner_contracts.py::test_bad_browser_values[window_width: true]
 all tests/test_runner_contracts.py::test_browser_settings_checked_before_launch[headless: 'false']
 all tests/test_runner_contracts.py::test_browser_settings_checked_before_launch[window_width: bad]
 all tests/test_runner_contracts.py::test_cleanup_after_failure[init]
 all tests/test_runner_contracts.py::test_cleanup_after_failure[pool]
 all tests/test_runner_contracts.py::test_cleanup_after_failure[report]
+all tests/test_runner_contracts.py::test_cleanup_keeps_primary_stop_and_closes_everything
 all tests/test_runner_contracts.py::test_close_remaining_resources
 all tests/test_runner_contracts.py::test_dry_run_never_dispatches_work[both]
 all tests/test_runner_contracts.py::test_dry_run_never_dispatches_work[chapters]
 all tests/test_runner_contracts.py::test_dry_run_never_dispatches_work[task_center]
+all tests/test_runner_contracts.py::test_homework_click_is_not_confirmation
+all tests/test_runner_contracts.py::test_init_after_context_never_saves_partial_state
+all tests/test_runner_contracts.py::test_legacy_numeric_settings
 all tests/test_runner_contracts.py::test_partial_browser_construction
 all tests/test_runner_contracts.py::test_quiz_stop_precedes_parsing
+all tests/test_runner_contracts.py::test_real_dispatch_keeps_selected_scope[both]
+all tests/test_runner_contracts.py::test_real_dispatch_keeps_selected_scope[chapters]
+all tests/test_runner_contracts.py::test_real_dispatch_keeps_selected_scope[task_center]
 all tests/test_runner_contracts.py::test_reject_malformed_config[account: {login_method: password}]
 all tests/test_runner_contracts.py::test_reject_malformed_config[browser: false]
 all tests/test_runner_contracts.py::test_reject_malformed_config[course: []]
@@ -123,6 +159,11 @@ all tests/test_runner_contracts.py::test_run_exit_and_cleanup[error-1]
 all tests/test_runner_contracts.py::test_run_exit_and_cleanup[interrupt-130]
 all tests/test_runner_contracts.py::test_run_exit_and_cleanup[login-1]
 all tests/test_runner_contracts.py::test_run_exit_and_cleanup[risk-2]
+all tests/test_runner_contracts.py::test_same_title_and_retry_are_counted_by_identity
+all tests/test_runner_contracts.py::test_stop_reaches_run_and_prevents_next_course[card]
+all tests/test_runner_contracts.py::test_stop_reaches_run_and_prevents_next_course[center]
+all tests/test_runner_contracts.py::test_stop_reaches_run_and_prevents_next_course[preview]
+all tests/test_runner_contracts.py::test_unconfirmed_result_does_not_repeat_side_effects
 all tests/test_runner_contracts.py::test_unknown_is_never_reported_done
 all tests/test_runner_contracts.py::test_verified_result_controls_report[0-done]
 all tests/test_runner_contracts.py::test_verified_result_controls_report[1-failed]

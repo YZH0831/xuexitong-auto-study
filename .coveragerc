@@ -7,9 +7,11 @@ parallel = True
 cxlab =
     cxlab
     */project/cxlab
+    */unpacked/chaoxing-auto-study-*/cxlab
 tools =
     tools
     */project/tools
+    */unpacked/chaoxing-auto-study-*/tools
 
 [report]
 precision = 1

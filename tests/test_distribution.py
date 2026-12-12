@@ -8,12 +8,18 @@ from pathlib import Path
 
 import pytest
 
-from defects import known, require
+from defects import require
 from offline import ROOT, TESTS
 
 
 ENTRY = {
-    "cxlab/backup.py", "cxlab/persistence.py", "cxlab/__init__.py", "cxlab/run_activity.py", "cxlab/version.py", "main.py", "VERSION",
+    "cxlab/backup.py", "cxlab/persistence.py", "cxlab/__init__.py", "cxlab/run_activity.py",
+    "cxlab/version.py", "main.py", "VERSION", "SetDeepSeekKey.bat", "SetTiku.bat",
+    "run.bat", "run_dry.bat", "tools/set_key_gui.py", "tools/tiku_gui.py", "tools/doctor.py",
+    *("cxlab/" + module + ".py" for module in (
+        "answers browser config course document font_decoder homework humanize llm_answer "
+        "local_repair login logutil online_answer popups quiz reasoning report runner secret tiku video"
+    ).split()),
     "config.example.yaml", "requirements.txt", "tools/web_ui.py", "tools/web_ui.html",
     "tools/windows_console_window.py", "tools/create_desktop_shortcut.py", "setup.bat",
     "start.bat", "webui.bat", "data/font_map_table.json", "tools/check_secrets.py",
@@ -88,7 +94,6 @@ def test_untracked_answers_excluded(package_root):
 
 
 @pytest.mark.parametrize("entry", ["tools/web_ui.html", "tools/web_ui.py", "webui.bat"])
-@known("F11", "missing console entry must prevent successful distribution")
 def test_missing_console_entry(package_root, entry):
     (package_root / entry).unlink()
     rc = run(package_root, sys.executable, "tools/package.py", expected=None)
@@ -139,3 +144,25 @@ def test_staged_private_file_is_rejected(package_root):
     (package_root / name).write_text("[]", encoding="utf-8")
     run(package_root, "git", "add", "-f", "--", name)
     run(package_root, sys.executable, "tools/check_secrets.py", "--staged", expected=1)
+
+
+def test_repacking_does_not_collect_local_files(package_root, tmp_path):
+    original = build(package_root)
+    [archive] = (package_root / "dist").glob("*.zip")
+    base = tmp_path / "unpacked"
+    with zipfile.ZipFile(archive) as z:
+        z.extractall(base)
+    [copy] = base.iterdir()
+    (copy / "tools/untracked.py").write_text("# private local scratch", encoding="utf-8")
+    (copy / "data/answers.json").write_text("[]", encoding="utf-8")
+    assert build(copy) == original
+
+
+@pytest.mark.parametrize("missing", ["cxlab/runner.py", "tools/web_ui.html", "start.bat"])
+def test_failed_package_does_not_overwrite_good_zip(package_root, missing):
+    build(package_root)
+    [archive] = (package_root / "dist").glob("*.zip")
+    original = archive.read_bytes()
+    (package_root / missing).unlink()
+    run(package_root, sys.executable, "tools/package.py", expected=2)
+    assert archive.read_bytes() == original

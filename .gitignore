@@ -2,7 +2,8 @@
 # 含 API Key / 手机号 / 密码
 config.yaml
 config.yaml.bak
-config.yaml.webbak
+config.yaml.webbak*
+config.yaml.*
 config.yaml.lock
 *.bak
 *.bak-*
@@ -21,6 +22,9 @@ data/*.local.json
 # tikuAdapter 本地服务：二进制较大，题库/日志含真实题目
 tools/tikuAdapter/
 .env
+.env.*
+*.dpapi
+*.log
 *.key
 *.pem
 
@@ -54,3 +58,6 @@ desktop.ini
 .coverage
 .coverage.*
 coverage.json
+.mypy_cache/
+.ruff_cache/
+offline.xml

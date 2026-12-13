@@ -3,7 +3,7 @@
 使用干净的 Git 源码副本和独立 Python 3.10+ 环境。需要 Git 和 Node.js（CI 使用 24）。只在准备环境时安装依赖，无需下载浏览器。请勿在含私人配置或题库的目录运行分发和扫描工具。
 
 ```text
-python -m pip install -r requirements-dev.txt
+python -m pip install -r requirements-quality.txt
 pytest -q
 pytest -q --check-inventory
 ```
@@ -12,11 +12,26 @@ CI 关闭第三方插件自动加载（`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`）。�
 
 ## 读懂结果
 
-- tests/collection.txt 是受保护的最低收集清单。新增项照常运行。用 `pytest --collect-only -q` 核对变更，有意更名或更换测试时同步审查清单。CI 用 `--check-inventory` 拦截漏收、重复、无问题标记的 xfail 和非预期跳过。仅非 Windows 可跳过 12 项特定平台测试。在 Windows 上缺少 Node 也会让该检查失败。
+- tests/collection.txt 是受保护的精确收集清单。开发时 pytest -q 会运行新测试，正式检查必须同步登记。用 `pytest --collect-only -q` 核对变更，有意更名或更换测试时同步审查清单。CI 用 `--check-inventory` 拦截漏收、重复、额外节点、xfail 和非预期跳过。仅非 Windows 可跳过 12 项特定平台测试。在 Windows 上缺少 Node 也会让该检查失败。
 - tests/inventory.py 列出 25 个过渡脚本，每个脚本在独立解释器中运行，计作一个 pytest 项。非零退出、空输出和带 [FAIL] 或 [SKIP] 的输出都会失败。子断言数不能由汇总反推。旧脚本里的 Win32 互斥检查仅在 Windows 运行，另有独立的跨进程互斥测试。
 - F13 已修正。会话分类使用固定请求替身，B1–B5 继续运行。七处 Report 构造改回正确参数顺序，另读回实际快照和行数据。原实机探测单独保留，断言失败会向外传播。
-- 阶段 2 保留了阶段 1 全部 156 个节点，并撤销 33 个旧缺陷的 xfail。清单已扩充到 198 项。回归测试均按正常通过或失败统计。以后新增已知缺陷时，使用 tests/defects.py 关联编号，普通断言、非预期异常和严格 XPASS 均不得被标为已知失败。
-- 发布前对标签对应的同一提交执行 `python -m pytest -q --check-inventory --runxfail --tb=short`。当前保守策略要求 Windows、Ubuntu 上的所有适用契约均通过。旧标签如缺少开发配置也会阻断。普通测试任务中列出的 XFAIL 不能当成发布许可。本地打包工具本身不会执行这道检查。
+- 阶段 2 撤销 33 个旧缺陷的 xfail，阶段 3 保留 215 个节点。阶段 4 新增 30 项。新缺陷可在调查期间使用 tests/defects.py 明确关联问题，正式必测清单不接受未解决的 xfail。Windows 无允许跳过项。其他系统仅允许清单中显式标为 windows 的项目跳过。
+- 发布预检使用同一入口并额外传入 --runxfail。实际发布作业测试标签解析出的提交，在创建发布前再次核对提交、版本和最终 ZIP。旧标签缺少开发配置或清单时会阻断。
+
+## 持续验收
+
+~~~text
+python -B maintenance/quality.py --out ../quality-review
+python -B maintenance/quality.py --out ../quality-release --release
+~~~
+
+每次使用新的外部目录和干净的独立 Git 克隆，避免混用历史覆盖数据或旧 ZIP。开发检查需要 Python、Git、Node.js 和 requirements-quality.txt，产品运行依赖保持原样。CI 的两个系统各运行 Python 3.10、3.12、3.13。标签发布前在 Windows 和 Ubuntu 各运行 Python 3.12。CI 不上传 ZIP、日志或原始 XML，只把汇总写入任务摘要。
+
+1. 全索引和工作目录分别扫描。Ruff 检查 E9、F，保留有意导入的冒烟测试。mypy 用 Windows 目标类型检查七个模块，其中五个检查未注解函数体。Linux 解释器也使用 Windows 类型目标以识别 Win32 API，实际 Linux 运行仍由离线矩阵验证。
+2. 对照收集清单及 JUnit 执行结果。maintenance/history.txt 将历史编号关联到 33 个旧失败和两项 F13 脚本。报告逐组显示通过与所需数量。节点重命名应复核行为并同步两份清单。不得从当前结果直接覆盖基线。
+3. 合并本轮覆盖数据并报告分支分子和分母，记录两个高风险函数的条件节点。对 2,000 行合成日志做 300 次状态与日志轮询，核对返回值并记录时间和缓存大小。比较相同机器和方法，时间波动不阻断发布。
+4. 对照 maintenance/distribution.txt 独立核对 ZIP 的全部条目、内容、重打包清单和版本，再解压检查导入及 CLI。新增分发文件含发布说明时，先审查路径与隐私再更新清单。清单不含生成的 DISTRIBUTION-FILES.txt。新增源码开发工具不必加入产品包。
+5. quality.json 包含执行 SHA、检查退出码、历史覆盖、分支、轮询与分发统计。失败时检查最后阶段及终端输出。尚未执行的步骤不生成成功记录。offline.xml 和 coverage.json 仅供本地诊断。独立的 tools/package.py 只负责构建，不替代完整预检。
 
 ## 已转为常规回归的历史问题与正确预期
 
@@ -36,6 +51,7 @@ CI 关闭第三方插件自动加载（`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`）。�
 | F10 | test_distribution | 检查暂存的实际字节并支持中文路径 |
 | F11 | test_distribution | 缺少控制台页面、脚本或 BAT 时拒绝构建 |
 | F12 | test_run_activity | 进程失败退出时不通知任务完成 |
+| F13 | test_legacy 中的 test_session_guard 和 test_quiz_and_retry | 模拟会话与报告构造，保留实际落盘和失败传播检查 |
 | F14 | test_runner_contracts | 启动前检查尺寸与布尔值 |
 | F15 | test_run_activity | 清理无人持锁的残缺登记 |
 

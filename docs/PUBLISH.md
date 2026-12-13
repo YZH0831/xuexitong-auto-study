@@ -1,68 +1,29 @@
-# 发布到 GitHub
+# 发布检查与授权
 
-本地仓库已经准备好（`main` 分支、首个提交 v1.0.0、密钥扫描钩子已启用）。
-剩下只有"建远程仓库 + 推上去"这一步，二选一即可。
+## 源码预检
 
-## 方式 0：双击 `publish.bat`（最省事）
+使用无私人数据的独立 Git 副本。获取推送、合并、打标签或正式发布授权之前只做本地检查。确认当前分支和目标提交，检查 git status -sb、git diff --check、git diff --cached 及远端指向。输出不得包含凭据。
 
-1. 打开 <https://github.com/new> 建一个**空仓库**（名字如 `chaoxing-auto-study`，
-   **不要**勾 Add README / .gitignore / license）
-2. 双击项目根目录的 `publish.bat`
-3. 按提示粘贴仓库地址；若是 HTTPS 地址，再粘贴一次 Token（输入不回显）
+~~~text
+python -m pip install -r requirements-quality.txt
+python tools/check_secrets.py --staged
+python -B maintenance/quality.py --out ../quality-release --release
+~~~
 
-脚本会先跑密钥扫描，通过后才推送；Token 只用一次，推完自动从 `git remote` 里抹掉。
+输出目录应在工程外且尚不存在。详见 [离线检查](OFFLINE_TESTS.md)。新增发布说明或包文件时人工核对 maintenance/distribution.txt。不要用本地成功替代远端检查。预提交钩子只有显式安装后才生效。索引扫描与工作区扫描均不覆盖整个 Git 历史。
 
-## 方式 A：命令行脚本推送
+## 推送与凭据
 
-1. 打开 <https://github.com/new>
-   - Repository name：`xuexitong-auto-study`
-   - 可见性：Public 或 Private 都行
-   - **不要**勾选 "Add a README / .gitignore / license"（本地已经有了，勾了会冲突）
-2. 在项目目录执行：
+publish.bat 调用 tools/publish.py，使用当前分支。tools/publish.sh 沿用 main。两者会设置或更新 origin 并推送，使用前确认授权和目标。脚本的扫描只覆盖文件与索引，不能替代完整预检。不要把令牌放在 URL、命令行或脚本中。可以使用 SSH。HTTPS 使用无凭据地址和交互输入或受控环境变量。Git 需要支持 --config-env，认证头仅交给推送子进程。避免记录环境变量和网络跟踪日志。
 
-```bash
-bash tools/publish.sh git@github.com:<你的用户名>/xuexitong-auto-study.git
-```
+旧脚本可能在本地 Git 远端地址中留下令牌。新脚本不自动迁移历史配置。如怀疑发生过泄露，先撤销或轮换凭据，再经授权清理既有配置及记录。不要展示旧地址原文。
 
-没配 SSH key 的话用 HTTPS + Token：
+## 正式发布
 
-```bash
-GITHUB_TOKEN=ghp_你的token bash tools/publish.sh https://github.com/<你的用户名>/xuexitong-auto-study.git
-```
+- 先核对 VERSION、cxlab/version.py、变更记录和目标标签 v加版本号。校验实际候选包可用下列命令，把示例中的版本替换为目标版本。
+- 仅在明确授权后推送指定标签或手动触发工作流。先解析目标提交，两平台对同一提交完成预检，发布作业核对标签、提交与实际 ZIP。确认 Release 输出和附件，记录提交、工作流及恢复点。
+- 重建同名发布可能先删除原发布。清理制品的工作流也具有删除权限。执行这类操作需单独授权。失败时保留证据，先恢复到验证过的提交再决定是否重发。
 
-Token 在 <https://github.com/settings/tokens> 创建（classic token 勾 `repo` 即可；
-fine-grained 需要 `Contents: Read and write`）。**用完记得删掉那个 token。**
-
-## 方式 B：手动三条命令
-
-```bash
-git remote add origin git@github.com:<你的用户名>/xuexitong-auto-study.git
-git push -u origin main
-git remote -v
-```
-
-## 推送前自检（脚本也会做）
-
-```bash
-.venv/Scripts/python.exe tools/check_secrets.py     # 必须 ✔ 通过
-git status --short                                  # 不应出现 config.yaml / state/ / logs/
-```
-
-## 常见问题
-
-| 现象 | 处理 |
-|---|---|
-| `Permission denied (publickey)` | 没配 SSH key，改用 HTTPS + Token，或先 `ssh-keygen` 并把公钥加到 GitHub |
-| `remote: Support for password authentication was removed` | GitHub 已不支持密码推送，必须用 Token |
-| `Updates were rejected` | 远程仓库初始化时勾了 README，先 `git pull --rebase origin main` 再推 |
-| `x-access-token:...` 出现在 `git remote -v` | 推完把 URL 换回不带 token 的形式：`git remote set-url origin https://github.com/...` |
-| 想改提交作者 | `git config user.name "你的名字"; git config user.email "你的邮箱"; git commit --amend --reset-author --no-edit` |
-
-## 之后怎么维护版本
-
-```bash
-.venv/Scripts/python.exe tools/package.py     # 重新生成 dist/*.zip
-git add -A && git commit -m "feat: xxx"
-git push
-git tag v1.0.0 && git push --tags             # 打标签（可选）
-```
+~~~text
+python -B maintenance/quality.py --archive dist/chaoxing-auto-study-v1.3.5.zip --tag v1.3.5
+~~~

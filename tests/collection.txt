@@ -213,3 +213,14 @@ all tests/test_runner_contracts.py::test_chapter_review_effects[failed-None-fail
 all tests/test_runner_contracts.py::test_chapter_review_effects[skipped-None-skipped-skipped-]
 all tests/test_runner_contracts.py::test_chapter_review_error_precedes_record
 all tests/test_runner_contracts.py::test_stop_retained_when_cleanup_also_fails
+all tests/test_distribution.py::test_forced_private_paths_fail_without_hook[data/answers.json]
+all tests/test_distribution.py::test_forced_private_paths_fail_without_hook[state/session.json]
+all tests/test_distribution.py::test_forced_private_paths_fail_without_hook[docs/config.yaml.bak-1]
+all tests/test_distribution.py::test_forced_private_paths_fail_without_hook[tools/.env.local]
+all tests/test_distribution.py::test_forced_private_paths_fail_without_hook[tools/credentials.pem]
+all tests/test_distribution.py::test_forced_private_paths_fail_without_hook[tools/tikuAdapter/private.db]
+all tests/test_distribution.py::test_index_content_checked_when_worktree_is_cleaned[api_key]
+all tests/test_distribution.py::test_index_content_checked_when_worktree_is_cleaned[access_token]
+all tests/test_distribution.py::test_index_content_checked_when_worktree_is_cleaned[Authorization: Bearer]
+all tests/test_distribution.py::test_index_content_checked_when_worktree_is_cleaned[Cookie]
+all tests/test_web_console_resilience.py::ConsoleResilienceTests::test_untrusted_requests_cannot_read_config_or_start_jobs

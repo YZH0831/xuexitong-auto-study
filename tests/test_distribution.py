@@ -166,3 +166,32 @@ def test_failed_package_does_not_overwrite_good_zip(package_root, missing):
     (package_root / missing).unlink()
     run(package_root, sys.executable, "tools/package.py", expected=2)
     assert archive.read_bytes() == original
+
+
+@pytest.mark.parametrize("relative", [
+    "data/answers.json", "state/session.json", "docs/config.yaml.bak-1",
+    "tools/.env.local", "tools/credentials.pem", "tools/tikuAdapter/private.db",
+])
+def test_forced_private_paths_fail_without_hook(package_root, relative):
+    p = package_root / relative
+    p.parent.mkdir(exist_ok=True, parents=True)
+    p.write_text("{}", encoding="utf-8")
+    run(package_root, "git", "add", "-f", "--", relative)
+    run(package_root, sys.executable, "tools/check_secrets.py", expected=1)
+    run(package_root, sys.executable, "tools/check_secrets.py", "--staged", expected=1)
+    run(package_root, sys.executable, "tools/package.py", expected=1)
+    assert not (package_root / "dist").exists()
+
+
+@pytest.mark.parametrize("field", ["api_key", "access_token", "Authorization: Bearer", "Cookie"])
+def test_index_content_checked_when_worktree_is_cleaned(package_root, field):
+    path = package_root / "example.txt"
+    value = "A" * 28
+    prefix = field + (" " if "Bearer" in field else ": ")
+    path.write_text(prefix + value, encoding="utf-8")
+    run(package_root, "git", "add", "--", path.name)
+    run(package_root, sys.executable, "tools/check_secrets.py", expected=1)
+    path.write_text("clean", encoding="utf-8")
+    run(package_root, sys.executable, "tools/check_secrets.py", "--staged", expected=1)
+    if field == "api_key":
+        run(package_root, sys.executable, "tools/check_secrets.py", "--tracked", expected=1)

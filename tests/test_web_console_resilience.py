@@ -160,6 +160,21 @@ class ConsoleResilienceTests(unittest.TestCase):
         self.assertEqual(response["source"], "log")
         self.assertEqual(response["items"][0]["name"], "历史课程")
 
+    def test_untrusted_requests_cannot_read_config_or_start_jobs(self):
+        ui.CONFIG.write_text("{}", encoding="utf-8")
+        with patch.object(ui, "start_job", return_value=(True, "ok")) as start:
+            self.assertEqual(self.request("/api/config", headers={"Host": "outside.invalid"})[0], 403)
+            body = json.dumps({"cmd": "dry"})
+            for headers in ({"Host": "outside.invalid"}, {"Sec-Fetch-Site": "cross-site"}):
+                code, result = self.request("/api/run", "POST", body, headers)
+                self.assertEqual(code, 403)
+                self.assertIn("error", result)
+            start.assert_not_called()
+            code, result = self.request("/api/run", "POST", body, {"Sec-Fetch-Site": "same-origin"})
+            self.assertEqual((code, result["ok"]), (200, True))
+            start.assert_called_once()
+        self.assertEqual(ui.CONFIG.read_text(encoding="utf-8"), "{}")
+
     def test_bad_requests_do_not_fetch_or_start(self):
         with patch.object(ui, "_fetch_courses") as fetch, patch.object(ui, "start_job") as run:
             for body in (b"{", b"[]", b"\xff", b'{"force":"false"}'):

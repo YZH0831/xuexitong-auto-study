@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 
+from tools import check_secrets
+
 DIST = ROOT / "dist"
 NAME = "chaoxing-auto-study"
 
@@ -82,9 +84,7 @@ def collect():
         for p in base.rglob("*"):
             if p.relative_to(ROOT).as_posix() not in tracked or not _safe_file(p):
                 continue
-            if (p.name.lower().startswith("config.yaml")
-                    or p.name.lower() in {"answers.json", "question_pool.json", ".env", "storage_state.json"}
-                    or p.suffix.lower() in {".webbak", ".lock", ".key", ".pem", ".tmp"}):
+            if check_secrets.private_path(p.relative_to(ROOT).as_posix()) or p.suffix.lower() == ".lock":
                 continue
             if any(part in EXCLUDE_NAMES for part in p.parts):
                 continue
@@ -152,11 +152,20 @@ def main():
             if z.testzip() or any(f"{top}/{name}" not in names for name in REQUIRED_FILES):
                 print("✘ 分发包损坏或缺少必要文件")
                 return 2
-            if any(".local." in n or "DEVLOG" in n or n.startswith(
-                    (f"{top}/data/answers.json", f"{top}/data/question_pool.json",
-                     f"{top}/config.yaml")) for n in names):
-                print("✘ 自检失败，分发包含私人文件")
-                return 3
+            expected = {f"{top}/{rel}" for rel in entries + [MANIFEST]}
+            if names != expected or len(names) != len(z.infolist()):
+                print("✘ 分发包条目与构建清单不一致或存在重名")
+                return 2
+            for item in z.infolist():
+                rel = item.filename[len(top) + 1:]
+                if check_secrets.private_path(rel) or "DEVLOG" in rel:
+                    print("✘ 分发包含私人路径")
+                    return 3
+                if Path(rel).suffix.lower() not in check_secrets.SKIP_SUFFIX:
+                    text = z.read(item).decode("utf-8", errors="ignore")
+                    if check_secrets.scan_text(rel, text):
+                        print("✘ 分发包含疑似敏感内容")
+                        return 3
         pending.replace(out)
     finally:
         pending.unlink(missing_ok=True)

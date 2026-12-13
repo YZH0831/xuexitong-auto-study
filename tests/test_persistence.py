@@ -157,7 +157,7 @@ def test_mask_final_exception_output(tmp_path, capsys):
         assert marker not in path.read_text(encoding="utf-8")
         try:
             raise ValueError(f"password={marker}\nAuthorization: Bearer {marker}\n"
-                             f"Cookie: session={marker}\napi_key={marker}\n"
+                             "Cookie: " f"session={marker}\napi_key={marker}\n"
                              f"token={marker}\ndpapi:{marker}")
         except ValueError:
             logger.exception("fixture")

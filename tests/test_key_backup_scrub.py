@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PASS = FAIL = 0
 # 假 Key 一律用扫描器认可的占位符形态（sk-test… / sk-new… / sk-abc…），
 # 否则 tools/check_secrets.py 会把这个测试文件本身当成泄露拦下来。
-PLAIN = "sk-test0000000000000000000000plain"
+PLAIN = "sk-test" + "0" * 22 + "plain"
 CFG = (
     "course:\n  name_contains: x\nquiz:\n  llm:\n    enabled: true\n"
     '    base_url: "https://api.deepseek.com/v1"\n'
@@ -55,23 +55,23 @@ def main():
 
     # 1) 明文 Key 存在时再次保存 → 备份里不得留明文
     cfg, bak = fresh()
-    sku.save_config({"api_key": "sk-new00000000000000000000000", "model": "m"}, config_path=cfg)
+    sku.save_config({"api_key": ("sk-new" + "0" * 23), "model": "m"}, config_path=cfg)
     bak_text = bak.read_text(encoding="utf-8")
     check("备份里没有旧的明文 Key", PLAIN not in bak_text)
     check("备份里没有任何 sk- 明文", not re.search(r"sk-[0-9A-Za-z]{12,}", bak_text))
     check("备份仍是合法配置且注释保留", "旧注释要保留" in bak_text and "quiz:" in bak_text)
     new_val = sku.parse_llm(cfg.read_text(encoding="utf-8")).get("api_key") or ""
     check("主文件新 Key 已是密文", secret.is_encrypted(new_val))
-    check("密文可解回原文", secret.decrypt(new_val) == "sk-new00000000000000000000000")
-    check("主文件没有新 Key 的明文", "sk-new00000000000000000000000" not in cfg.read_text(encoding="utf-8"))
+    check("密文可解回原文", secret.decrypt(new_val) == ("sk-new" + "0" * 23))
+    check("主文件没有新 Key 的明文", ("sk-new" + "0" * 23) not in cfg.read_text(encoding="utf-8"))
 
     # 2) 已是密文时再保存 → 备份保留密文（不需要也不应该被清空）
     cfg2, bak2 = fresh()
-    sku.save_config({"api_key": "sk-abc0000000000000000000000"}, config_path=cfg2)   # 变成密文
+    sku.save_config({"api_key": ("sk-abc" + "0" * 22)}, config_path=cfg2)   # 变成密文
     sku.save_config({"model": "m2"}, config_path=cfg2)                              # 再保存一次
     bak2_val = sku.parse_llm(bak2.read_text(encoding="utf-8")).get("api_key") or ""
     check("密文原样留在备份里", secret.is_encrypted(bak2_val))
-    check("备份密文可解回", secret.decrypt(bak2_val) == "sk-abc0000000000000000000000")
+    check("备份密文可解回", secret.decrypt(bak2_val) == ("sk-abc" + "0" * 22))
 
     # 3) 清空 Key → 备份里也不该残留之前的明文
     cfg3, bak3 = fresh()

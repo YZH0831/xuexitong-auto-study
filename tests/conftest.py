@@ -73,7 +73,7 @@ def pytest_sessionfinish(session, exitstatus):
 
 def pytest_addoption(parser):
     parser.addoption("--check-inventory", action="store_true",
-                     help="Require the full offline baseline and reject unexpected skips")
+                     help="Require the exact offline inventory and reject unexpected skips")
 
 
 def pytest_collection_finish(session):
@@ -88,11 +88,14 @@ def pytest_collection_finish(session):
         expected[node] = target
     actual = {item.nodeid for item in session.items}
     missing = expected.keys() - actual
-    if missing or len(actual) != len(session.items):
-        raise pytest.UsageError(f"Missing or duplicate offline tests. Missing={sorted(missing)}")
+    extra = actual - expected.keys()
+    if not expected or missing or extra or len(actual) != len(session.items):
+        raise pytest.UsageError(
+            f"Offline inventory mismatch or duplicate. Missing={sorted(missing)} extra={sorted(extra)}"
+        )
     for item in session.items:
-        if item.get_closest_marker("xfail") and not item.get_closest_marker("known"):
-            raise pytest.UsageError(f"Untracked xfail on {item.nodeid}")
+        if item.get_closest_marker("xfail"):
+            raise pytest.UsageError(f"Expected failure in required inventory: {item.nodeid}")
     session.config.allowed_skips = {
         node for node, target in expected.items() if target == "windows" and os.name != "nt"
     }
@@ -103,9 +106,7 @@ def pytest_runtest_makereport(item, call):
     report = (yield).get_result()
     if not item.config.getoption("--check-inventory") or not report.skipped:
         return
-    if hasattr(report, "wasxfail") and item.get_closest_marker("known"):
-        return
-    if item.nodeid not in item.config.allowed_skips:
+    if hasattr(report, "wasxfail") or item.nodeid not in item.config.allowed_skips:
         report.outcome = "failed"
         report.longrepr = f"Unexpected skip for {item.nodeid} {report.longrepr}"
 

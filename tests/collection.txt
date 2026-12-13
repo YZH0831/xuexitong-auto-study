@@ -239,3 +239,7 @@ all tests/test_quality.py::test_archive_rejected_before_execution[manifest]
 all tests/test_quality.py::test_archive_rejected_before_execution[tamper]
 all tests/test_quality.py::test_archive_rejected_before_execution[secret]
 all tests/test_quality.py::test_archive_rejected_before_execution[tag]
+all tests/test_quality.py::test_publish_token_never_enters_git_arguments[success]
+all tests/test_quality.py::test_publish_token_never_enters_git_arguments[failure]
+all tests/test_quality.py::test_publish_token_never_enters_git_arguments[interrupt]
+all tests/test_quality.py::test_push_rejects_embedded_credentials_before_changing_origin

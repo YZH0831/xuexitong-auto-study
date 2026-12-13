@@ -30,20 +30,13 @@ PY=".venv/Scripts/python.exe"
 [ -x "$PY" ] || PY="python"
 "$PY" tools/check_secrets.py || { echo "✘ 扫描未通过，已中止推送"; exit 1; }
 
-echo "③ 配置远端 …"
-if [ -n "$GITHUB_TOKEN" ]; then
-  case "$URL" in
-    https://*) URL="https://x-access-token:${GITHUB_TOKEN}@${URL#https://}" ;;
-  esac
-fi
-if git remote | grep -q '^origin$'; then
-  git remote set-url origin "$URL"
-else
-  git remote add origin "$URL"
-fi
-git remote -v | sed 's/x-access-token:[^@]*@/x-access-token:***@/'
+"$PY" tools/check_secrets.py --tracked || exit 1
 
-echo "④ 推送 …"
-git push -u origin main
+# HTTPS 凭据与 Windows 入口共用同一处理方式。保留原脚本推送 main 的约定。
+"$PY" - "$URL" <<'PY'
+import os
+import sys
+from tools.publish import push_branch
 
-echo "✔ 完成：$(git remote get-url origin | sed 's/x-access-token:[^@]*@/x-access-token:***@/')"
+sys.exit(push_branch(sys.argv[1], "main", os.environ.get("GITHUB_TOKEN", "").strip()))
+PY

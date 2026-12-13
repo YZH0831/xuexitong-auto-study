@@ -67,3 +67,45 @@ def test_archive_rejected_before_execution(monkeypatch, tmp_path, fault):
     with pytest.raises(ValueError):
         checks.verify_archive(dest, tag="v0.invalid" if fault == "tag" else "v" + version)
 
+
+@pytest.mark.parametrize("condition", ["success", "failure", "interrupt"])
+def test_publish_token_never_enters_git_arguments(monkeypatch, capsys, condition):
+    import base64
+    from types import SimpleNamespace
+    from tools import publish
+
+    repo = "https://example.invalid/owner/project.git"
+    value = "fixture-" + "A" * 20
+    encoded = base64.b64encode(("x-access-token:" + value).encode()).decode()
+    monkeypatch.setenv("GITHUB_TOKEN", value)
+    monkeypatch.setattr(publish.sys, "argv", ["publish.py", "--repo", repo])
+    commands = []
+
+    def simulate(cmd, **kwargs):
+        commands.append(cmd)
+        if "push" in cmd:
+            if condition == "interrupt":
+                raise KeyboardInterrupt()
+            assert encoded in str(kwargs["env"])
+            return SimpleNamespace(returncode=int(condition == "failure"), stdout=value, stderr=encoded)
+        text = "main" if "--abbrev-ref" in cmd else ""
+        return SimpleNamespace(returncode=0, stdout=text, stderr="")
+
+    monkeypatch.setattr(publish, "run", simulate)
+    if condition == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            publish.main()
+    else:
+        assert publish.main() == (0 if condition == "success" else 2)
+    assert any("push" in cmd for cmd in commands)
+    assert any("remote" in cmd and repo in cmd for cmd in commands)
+    output = capsys.readouterr()
+    for secret in (value, encoded):
+        assert secret not in str(commands) + output.out + output.err
+
+
+def test_push_rejects_embedded_credentials_before_changing_origin(monkeypatch):
+    from tools import publish
+
+    monkeypatch.setattr(publish, "git", lambda *a, **kw: pytest.fail("unexpected Git change"))
+    assert publish.push_branch("https://sample:synthetic@example.invalid/r", "main", "") == 1

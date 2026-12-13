@@ -140,4 +140,3 @@ def verify_archive(archive: Path, *, tag: str | None = None) -> int:
             else:
                 require("--dry-run" in value and "--config" in value, "CLI options missing")
     return len(expected)
-

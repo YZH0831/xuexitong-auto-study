@@ -15,8 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 PASS = FAIL = 0
-# 假 Key 一律用扫描器认可的占位符形态（sk-test… / sk-new… / sk-abc…），
-# 否则 tools/check_secrets.py 会把这个测试文件本身当成泄露拦下来。
+# 只在临时测试中组合合成值，避免为测试字符串放宽分发扫描。
 PLAIN = "sk-test" + "0" * 22 + "plain"
 CFG = (
     "course:\n  name_contains: x\nquiz:\n  llm:\n    enabled: true\n"

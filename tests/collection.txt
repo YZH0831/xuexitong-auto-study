@@ -196,3 +196,20 @@ windows tests/test_windows_launchers.py::WindowsLauncherTests::test_setup_retrie
 windows tests/test_windows_launchers.py::WindowsLauncherTests::test_shortcut_recreation_preserves_unknown_link_until_explicit_replace
 windows tests/test_windows_launchers.py::WindowsLauncherTests::test_webui_forwards_option_without_opening_a_browser
 all tests/test_runner_contracts.py::test_browser_launch_abort_retains_nonzero_outcome
+all tests/test_run_activity.py::test_managed_status_is_one_observation[None]
+all tests/test_run_activity.py::test_managed_status_is_one_observation[0]
+all tests/test_run_activity.py::test_managed_status_is_one_observation[2]
+all tests/test_run_activity.py::test_managed_status_is_one_observation[130]
+all tests/test_run_activity.py::test_process_poll_failure_releases_state_lock
+all tests/test_runner_contracts.py::test_chapter_review_effects[done--2-skipped-skipped-\u5c0f\u5706\u663e\u793a\u672a\u5f00\u653e\uff0c\u6309\u89c4\u5219\u8df3\u8fc7]
+all tests/test_runner_contracts.py::test_chapter_review_effects[failed-0-done-done-\u590d\u6838\uff1a\u5e73\u53f0\u5df2\u6807\u8bb0\u5b8c\u6210]
+all tests/test_runner_contracts.py::test_chapter_review_effects[manual-0-manual-manual-\u590d\u6838\uff1a\u5e73\u53f0\u5df2\u6807\u8bb0\u5b8c\u6210]
+all tests/test_runner_contracts.py::test_chapter_review_effects[done--1-skipped-skipped-\u590d\u6838\uff1a\u5e73\u53f0\u663e\u793a\u6a59\u8272 0\uff08\u65e0\u672a\u5b8c\u6210\u4efb\u52a1\u70b9\uff09]
+all tests/test_runner_contracts.py::test_chapter_review_effects[failed--1-failed-failed-\u590d\u6838\uff1a\u5e73\u53f0\u663e\u793a\u6a59\u8272 0\uff08\u65e0\u672a\u5b8c\u6210\u4efb\u52a1\u70b9\uff09]
+all tests/test_runner_contracts.py::test_chapter_review_effects[done-3-failed-failed-\u590d\u6838\uff1a\u5e73\u53f0\u4ecd\u663e\u793a 3 \u4e2a\u672a\u5b8c\u6210]
+all tests/test_runner_contracts.py::test_chapter_review_effects[manual-3-manual-manual-\u590d\u6838\uff1a\u5e73\u53f0\u4ecd\u663e\u793a 3 \u4e2a\u672a\u5b8c\u6210]
+all tests/test_runner_contracts.py::test_chapter_review_effects[done-None-manual-unknown-\u5e73\u53f0\u7ed3\u679c\u672a\u786e\u8ba4\uff0c\u672c\u8f6e\u4e0d\u91cd\u590d\u5904\u7406]
+all tests/test_runner_contracts.py::test_chapter_review_effects[failed-None-failed-failed-]
+all tests/test_runner_contracts.py::test_chapter_review_effects[skipped-None-skipped-skipped-]
+all tests/test_runner_contracts.py::test_chapter_review_error_precedes_record
+all tests/test_runner_contracts.py::test_stop_retained_when_cleanup_also_fails

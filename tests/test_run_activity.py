@@ -179,3 +179,33 @@ bank.save_pool()
                 child.wait(timeout=5)
             child.stdin.close()
             child.stdout.close()
+
+
+@pytest.mark.parametrize("code", [None, 0, 2, 130])
+def test_managed_status_is_one_observation(tmp_path, monkeypatch, code):
+    log = tmp_path / "run_old.log"
+    log.write_text("进度 3/4s (75%)", encoding="utf-8")
+    process = Mock(pid=4321)
+    process.poll.side_effect = [code, AssertionError("polled twice")]
+    for name, value in dict(ROOT=tmp_path, LOGS=tmp_path, PROC=process, PROC_CMD="dry",
+                            PROC_START=42.5, SERVER=None, LOG_SELECTION=(None, 0.0, None)).items():
+        monkeypatch.setattr(web_ui, name, value)
+    alive = code is None
+    assert web_ui.status_payload() == {
+        "running": alive, "pid": 4321 if alive else None,
+        "cmd": "dry" if alive else "", "label": "试运行" if alive else "",
+        "started": 42.5 if alive else 0.0, "last_rc": code,
+        "external": False, "version": web_ui.version(), "port": 0,
+        "log_file": "" if alive else log.name, "log_mtime": 0 if alive else log.stat().st_mtime,
+        "progress": ({"cur": 0, "total": 0, "pct": 0} if alive
+                     else {"cur": 3, "total": 4, "pct": 75}),
+    }
+
+
+def test_process_poll_failure_releases_state_lock(monkeypatch):
+    process = Mock()
+    process.poll.side_effect = OSError("fixture")
+    monkeypatch.setattr(web_ui, "PROC", process)
+    with pytest.raises(OSError, match="fixture"):
+        web_ui.status_payload()
+    assert not web_ui.LOCK.locked()

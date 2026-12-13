@@ -357,3 +357,79 @@ def test_browser_launch_abort_retains_nonzero_outcome(app, monkeypatch, caplog):
         app.run()
     assert app.exit_code == 1
     assert "exit_code=1 outcome=failed" in caplog.text
+
+
+@pytest.mark.parametrize("local,hint,event,final,suffix", [
+    ("done", -2, "skipped", "skipped", "小圆显示未开放，按规则跳过"),
+    ("failed", 0, "done", "done", "复核：平台已标记完成"),
+    ("manual", 0, "manual", "manual", "复核：平台已标记完成"),
+    ("done", -1, "skipped", "skipped", "复核：平台显示橙色 0（无未完成任务点）"),
+    ("failed", -1, "failed", "failed", "复核：平台显示橙色 0（无未完成任务点）"),
+    ("done", 3, "failed", "failed", "复核：平台仍显示 3 个未完成"),
+    ("manual", 3, "manual", "manual", "复核：平台仍显示 3 个未完成"),
+    ("done", None, "manual", "unknown", "平台结果未确认，本轮不重复处理"),
+    ("failed", None, "failed", "failed", ""),
+    ("skipped", None, "skipped", "skipped", ""),
+])
+def test_chapter_review_effects(app, monkeypatch, caplog, local, hint, event, final, suffix):
+    prepare_chapter(app, monkeypatch, hint)
+    app._should_handle = lambda kind: False
+    app._process_attachment_cards = lambda *args: (local, "fixture", "document")
+    app._rescan_current_tasks = lambda *args, **kw: ("skipped", "")
+    app._continue_next_block = lambda *args: False
+    chapter = course.Chapter("a", "sample", None, 7)
+    if final == "unknown":
+        app.failed_chapters.append(chapter)
+    with caplog.at_level(logging.INFO, logger="audit"):
+        assert app.process_chapter(chapter) == event
+    note = "fixture" + ("；" + suffix if suffix else "")
+    assert app._last_chapter_note == note
+    assert f"结果: {event} | {note}" in caplog.text
+    assert chapter.hint == (7 if hint is None and final != "unknown" else hint)
+    assert app._unconfirmed == ({"a"} if final == "unknown" else set())
+    assert app.failed_chapters == ([chapter] if final in ("failed", "manual") else [])
+    assert app._chapter_results == {(0, "a"): {
+        "course_index": 0, "id": "a", "title": "sample", "status": final, "note": note,
+    }}
+    snapshot = json.loads(app.report.progress_path.read_text(encoding="utf-8"))
+    assert snapshot["rows"] == app.report.rows
+    assert snapshot["rows"][-1]["status"] == event
+    assert snapshot["rows"][-1]["note"] == note
+
+
+def test_chapter_review_error_precedes_record(app, monkeypatch):
+    prepare_chapter(app, monkeypatch, None)
+    app._should_handle = lambda kind: False
+    app._verify_chapter = Mock(side_effect=RiskControlStop("review stop"))
+    with pytest.raises(RiskControlStop, match="review stop"):
+        app.process_chapter(course.Chapter("a", "sample", None, 7))
+    assert not app._chapter_results and not app.report.rows
+    assert not app.report.progress_path.exists()
+
+
+def test_stop_retained_when_cleanup_also_fails(app, caplog):
+    order = []
+
+    def fail():
+        order.append("save")
+        raise OSError("synthetic")
+
+    def execute():
+        app.exit_code = 2
+        raise SystemExit(2)
+
+    app._execute = execute
+    app._summarize = lambda: order.append("stats")
+    app.bank = SimpleNamespace(save_pool=fail)
+    app.online = SimpleNamespace(close=lambda: order.append("online"))
+    app.session = SimpleNamespace(close=lambda: order.append("session"))
+    app.report = Report(app.cfg.output_dir, "synthetic", app.log)
+    with caplog.at_level(logging.INFO, logger="audit"), pytest.raises(SystemExit) as stopped:
+        app.run()
+    assert stopped.value.code == 2
+    assert order == ["stats", "save", "online", "session"]
+    assert "收尾失败 [保存题库] OSError" in caplog.text
+    assert "exit_code=2 outcome=safety_stop" in caplog.text
+    [path] = app.report.output_dir.glob("*.json")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert (data["outcome"], data["exit_code"]) == ("safety_stop", 2)

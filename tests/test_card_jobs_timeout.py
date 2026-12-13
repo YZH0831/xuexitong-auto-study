@@ -6,7 +6,6 @@
 """
 import io
 import sys
-import threading
 import time
 import tokenize
 from pathlib import Path

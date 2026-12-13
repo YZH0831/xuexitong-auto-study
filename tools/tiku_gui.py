@@ -184,7 +184,6 @@ def main_ui():
         f = 1.0
     root.geometry("%dx%d" % (min(int(620 * f), int(root.winfo_screenwidth() * 0.9)),
                             min(int(520 * f), int(root.winfo_screenheight() * 0.85))))
-    lab = ("Microsoft YaHei UI", 9)
     small = ("Microsoft YaHei UI", 8)
     mono = ("Consolas", 9)
 

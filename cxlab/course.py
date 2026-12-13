@@ -281,7 +281,6 @@ def filter_by_status(cards, cfg, log):
     kept, dropped = [], []
     for c in cards:
         st = c.get("status") or "unknown"
-        label = STATUS_LABELS.get(st, st)
         if mark_only:
             kept.append(c)
             continue

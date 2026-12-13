@@ -9,7 +9,7 @@ sys.path.insert(0, ROOT)
 
 from cxlab.config import Config, load_config               # noqa: E402
 from cxlab.online_answer import (                          # noqa: E402
-    OnlineAnswer, anchor_score, same_answer, resolve_letters,
+    OnlineAnswer, anchor_score,
 )
 
 logging.basicConfig(level=logging.CRITICAL)
@@ -83,12 +83,12 @@ BSTEM = "火灾蔓延的途径是（）。"
 BOPTS = [{"text": "热传导", "letter": "A"}, {"text": "热对流", "letter": "B"},
          {"text": "热辐射", "letter": "C"}, {"text": "以上都是", "letter": "D"}]
 bt1 = f"某站 {BSTEM} A 热传导 B 热对流 C 热辐射 D 以上都是 正确答案：C"
-bt2 = f"作业帮 火灾蔓延的途径是() A 热传导 B 热对流 C 热辐射 D 以上都是 答案：D"
+bt2 = "作业帮 火灾蔓延的途径是() A 热传导 B 热对流 C 热辐射 D 以上都是 答案：D"
 r = mk(bt1, bt2).search_cross(None, BSTEM, BOPTS, "single")
 results.append(case("半角括号源也能抽取", (r["a1"], r["a2"]), ("C", "D")))
 
 # 9. anchor_score 不再被页首 "AI" 锚定（答案 A 应有区分度）
-apage = f"AI摘要 " + "无关内容" * 30 + f" {STEM} A 甲选项 B 乙选项 C 丙选项 D 丁选项 答案：A"
+apage = "AI摘要 " + "无关内容" * 30 + f" {STEM} A 甲选项 B 乙选项 C 丙选项 D 丁选项 答案：A"
 results.append(case("anchor_score(pos) 对 A 不再系统性为 0",
                     anchor_score(apage, OPTS4, "A", apage.find("答案") + 3), 4))
 

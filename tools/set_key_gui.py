@@ -575,7 +575,7 @@ class App:
             self.log("✘ 模型名称不能为空", self.BAD)
             return
         self._set_busy(True)
-        self.log(f"→ 正在查询账户余额（免费接口）…", self.SUB)
+        self.log("→ 正在查询账户余额（免费接口）…", self.SUB)
 
         def work():
             ok_bal, bal_msg, _detail = query_balance(base, key)

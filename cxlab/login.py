@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 """登录：二维码 / 手机号密码 / 短信验证码；会话复用与校验。"""
-import re
 import time
 
 LOGIN_URL = "https://passport2.chaoxing.com/login?fid=&newversion=true&refer=https%3A%2F%2Fi.chaoxing.com"
@@ -121,7 +120,6 @@ def relogin(session, cfg, log):
     if cfg.account.phone and cfg.account.password:
         for attempt in range(1, int(cfg.login.relogin_max_attempts) + 1):
             log.info(f"自动重登录（密码方式）第 {attempt}/{int(cfg.login.relogin_max_attempts)} 次")
-            page = session.page
             try:
                 if open_login_page(session, cfg, log) and _password_login(session, cfg, log):
                     log.info("自动重新登录成功")

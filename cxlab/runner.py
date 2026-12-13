@@ -451,7 +451,7 @@ class Runner:
           logged_out→ 确实被顶号 → 走自动重新登录
           offline   → 网络问题，与顶号无关 → 走断网退避
         """
-        cfg, log = self.cfg, self.log
+        log = self.log
         tag = f"（{context}）" if context else ""
         detail = getattr(self.session, "multi_terminal_detail", "") or ""
         # 先把标记消费掉；后续若探测到真掉线，_do_relogin 会自行处理会话。
@@ -595,7 +595,7 @@ class Runner:
     # ---------------- 课时选择（交互） ----------------
     def _ask_lesson_strategy(self, courses):
         """选择课时范围：全部 / 同一规则 / 逐门指定。"""
-        log, cfg = self.log, self.cfg
+        log = self.log
         if self.lesson_mode != "pick":
             return
         print("\n===== 课时范围选择（已选 %d 门课程）=====" % len(courses))

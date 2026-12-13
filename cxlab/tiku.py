@@ -18,7 +18,6 @@
 - 连续失败 3 次自动熔断该 provider（本轮不再试），避免每次都等超时。
 """
 import json
-import os
 import re
 import socket
 import subprocess

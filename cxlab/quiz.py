@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 """章节测验：题目解析 -> 题库/大模型/联网作答 -> 提交 -> 结果回读沉淀。"""
-import difflib
 import re
 
 from . import reasoning

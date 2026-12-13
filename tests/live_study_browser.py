@@ -1,16 +1,14 @@
 """仅供手动执行的本机浏览器回归。"""
 
-import json
 import logging
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cxlab import answers, course, quiz, video
+from cxlab import course, quiz
 from cxlab.config import Config
 
 LOG = logging.getLogger(__name__)

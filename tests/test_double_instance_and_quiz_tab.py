@@ -7,7 +7,6 @@
 import ast
 import ctypes
 import hashlib
-import subprocess
 import sys
 from ctypes import wintypes
 from pathlib import Path

@@ -71,7 +71,7 @@ def main():
     session = BrowserSession(cfg, log)
 
     cfg["course"]["name_contains"] = "实验室安全"
-    course = course_mod.enter_course(session, course_mod.choose_courses(session, cfg, log)[0], cfg, log)
+    course_mod.enter_course(session, course_mod.choose_courses(session, cfg, log)[0], cfg, log)
     page = session.page
 
     print("\n===== 基准测试（优化前）=====")

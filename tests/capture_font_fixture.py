@@ -12,7 +12,7 @@ from cxlab.config import load_config  # noqa: E402
 from cxlab.logutil import setup_logging  # noqa: E402
 from cxlab import course as course_mod  # noqa: E402
 from cxlab import quiz as quiz_mod  # noqa: E402
-from cxlab.font_decoder import extract_font_css, FontDecoder  # noqa: E402
+from cxlab.font_decoder import extract_font_css  # noqa: E402
 
 cfg = load_config(str(ROOT / "config.yaml"))
 cfg["browser"]["headless"] = True

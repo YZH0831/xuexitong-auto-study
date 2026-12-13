@@ -2209,7 +2209,12 @@ class Runner:
                     note += "；已尝试提交/下一节推进"
                     hint = self._verify_chapter(ch)
 
-        review = _review_chapter(status, note, hint)
+        return self._finish_chapter(ch, ctype, hint, _review_chapter(status, note, hint))
+
+    def _finish_chapter(self, ch: course_mod.Chapter, ctype: str, hint: int | None,
+                        review: _ChapterReview) -> str:
+        """应用一次复核。先更新本轮结果和报告，再刷新进度与外层门控所用的提示。"""
+        log = self.log
         status, note = review.status, review.note
         if hint == course_mod.LOCKED_HINT:
             ch.hint = course_mod.LOCKED_HINT

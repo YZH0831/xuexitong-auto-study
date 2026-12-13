@@ -107,6 +107,9 @@ def pytest_runtest_makereport(item, call):
     if not item.config.getoption("--check-inventory") or not report.skipped:
         return
     if hasattr(report, "wasxfail") or item.nodeid not in item.config.allowed_skips:
+        # pytest does not count failures carrying wasxfail towards the process exit code.
+        if hasattr(report, "wasxfail"):
+            del report.wasxfail
         report.outcome = "failed"
         report.longrepr = f"Unexpected skip for {item.nodeid} {report.longrepr}"
 

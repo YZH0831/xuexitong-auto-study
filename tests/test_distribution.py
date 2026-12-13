@@ -195,3 +195,20 @@ def test_index_content_checked_when_worktree_is_cleaned(package_root, field):
     run(package_root, sys.executable, "tools/check_secrets.py", "--staged", expected=1)
     if field == "api_key":
         run(package_root, sys.executable, "tools/check_secrets.py", "--tracked", expected=1)
+
+
+def test_inventory_dynamic_xfail_returns_nonzero(tmp_path):
+    # Exercise pytest's session exit code, not just the terminal statistics.
+    root = tmp_path / "mini"
+    tests = root / "tests"
+    tests.mkdir(parents=True)
+    for name in ("conftest.py", "offline.py", "inventory.py"):
+        shutil.copyfile(TESTS / name, tests / name)
+    shutil.copyfile(ROOT / "pytest.ini", root / "pytest.ini")
+    (tests / "collection.txt").write_text("all tests/test_probe.py::test_status\n", encoding="utf-8")
+    probe = tests / "test_probe.py"
+    cmd = (sys.executable, "-m", "pytest", "-q", "--check-inventory")
+    probe.write_text('import pytest\ndef test_status():\n    pytest.xfail("probe")\n', encoding="utf-8")
+    run(root, *cmd, expected=1)
+    probe.write_text("def test_status():\n    assert True\n", encoding="utf-8")
+    run(root, *cmd)

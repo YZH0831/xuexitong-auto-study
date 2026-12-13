@@ -243,3 +243,4 @@ all tests/test_quality.py::test_publish_token_never_enters_git_arguments[success
 all tests/test_quality.py::test_publish_token_never_enters_git_arguments[failure]
 all tests/test_quality.py::test_publish_token_never_enters_git_arguments[interrupt]
 all tests/test_quality.py::test_push_rejects_embedded_credentials_before_changing_origin
+all tests/test_distribution.py::test_inventory_dynamic_xfail_returns_nonzero

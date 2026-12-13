@@ -3,6 +3,7 @@
 import re
 import time
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urljoin, urlsplit
 
 from . import course as course_mod
@@ -47,6 +48,29 @@ def _is_browser_gone(exc):
         return True
     msg = str(exc)
     return any(k in msg for k in _BROWSER_GONE_MARKERS)
+
+
+class _ChapterReview(NamedTuple):
+    status: str
+    note: str
+    unconfirmed: bool = False
+
+
+def _review_chapter(status: str, note: str, hint: int | None) -> _ChapterReview:
+    """只解释复核证据。未知结果沿用 manual 事件，由运行器另记 unknown 汇总。"""
+    if hint == course_mod.LOCKED_HINT:
+        return _ChapterReview("skipped", note + "；小圆显示未开放，按规则跳过")
+    if hint == 0:
+        return _ChapterReview("done" if status == "failed" else status, note + "；复核：平台已标记完成")
+    if hint == -1:
+        return _ChapterReview("skipped" if status == "done" else status,
+                              note + "；复核：平台显示橙色 0（无未完成任务点）")
+    if hint is not None:
+        return _ChapterReview("failed" if status == "done" else status,
+                              note + f"；复核：平台仍显示 {hint} 个未完成")
+    if status == "done":
+        return _ChapterReview("manual", note + "；平台结果未确认，本轮不重复处理", unconfirmed=True)
+    return _ChapterReview(status, note)
 
 
 class _ChapterNavigationError(RuntimeError):
@@ -2185,27 +2209,11 @@ class Runner:
                     note += "；已尝试提交/下一节推进"
                     hint = self._verify_chapter(ch)
 
+        review = _review_chapter(status, note, hint)
+        status, note = review.status, review.note
         if hint == course_mod.LOCKED_HINT:
-            # 处理过程中章节被平台关闭/未开放：按跳过处理，别当成失败或 -2 个未完成
             ch.hint = course_mod.LOCKED_HINT
-            status = "skipped"
-            note += "；小圆显示未开放，按规则跳过"
-        elif hint is not None:
-            if hint == 0:
-                note += "；复核：平台已标记完成"
-                if status == "failed":
-                    status = "done"
-            elif hint == -1:
-                note += "；复核：平台显示橙色 0（无未完成任务点）"
-                if status == "done":
-                    status = "skipped"
-            else:
-                note += f"；复核：平台仍显示 {hint} 个未完成"
-                if status == "done":
-                    status = "failed"
-        elif status == "done":
-            status = "manual"
-            note += "；平台结果未确认，本轮不重复处理"
+        if review.unconfirmed:
             self._unconfirmed.add(str(ch.id))
             self.failed_chapters = [c for c in self.failed_chapters if c.id != ch.id]
         if hint is not None:

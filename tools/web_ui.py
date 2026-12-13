@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from enum import Enum, auto
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import NamedTuple
 
 try:
     import yaml
@@ -370,13 +371,30 @@ def launch_locked(no_browser: bool, *, reuse_only: bool = False, report=print) -
     return 0
 
 
+class _JobSnapshot(NamedTuple):
+    running: bool
+    pid: int | None
+    cmd: str
+    started: float
+    last_rc: int | None
+
+
+def _job_snapshot() -> _JobSnapshot:
+    """只读本控制台登记的任务。锁内只轮询一次，退出后只保留返回码。"""
+    with LOCK:
+        if PROC is None:
+            return _JobSnapshot(False, None, "", 0.0, None)
+        rc = PROC.poll()
+        if rc is not None:
+            return _JobSnapshot(False, None, "", 0.0, rc)
+        return _JobSnapshot(True, PROC.pid, PROC_CMD, PROC_START, None)
+
+
 def idle_watchdog():
     """窗口关掉后没人访问，30 分钟自动回收后台服务。"""
     while True:
         time.sleep(60)
-        with LOCK:
-            alive = PROC is not None and PROC.poll() is None
-        if alive:
+        if _job_snapshot().running:
             touch()
             continue
         if time.time() - LAST_HIT > IDLE_EXIT_S and SERVER is not None:
@@ -518,8 +536,7 @@ def display_run_log(
     if runs is None:
         runs = active_runs(ROOT)
     if managed_running is None:
-        with LOCK:
-            managed_running = PROC is not None and PROC.poll() is None
+        managed_running = _job_snapshot().running
     own_logs = [run.log for run in runs if run.owner == CONSOLE_OWNER]
     if own_logs:
         return max(own_logs, key=_mtime)
@@ -545,22 +562,17 @@ def version() -> str:
 
 
 def status_payload() -> dict:
-    with LOCK:
-        rc = PROC.poll() if PROC is not None else None
-        alive = PROC is not None and rc is None
-        pid = PROC.pid if alive else None
-        cmd = PROC_CMD if alive else ""
-        started = PROC_START if alive else 0.0
+    job = _job_snapshot()
     runs = active_runs(ROOT)
-    log = display_run_log(runs, managed_running=alive)
+    log = display_run_log(runs, managed_running=job.running)
     lines = cached_tail_text(log, 120)
     return {
-        "running": alive,
-        "pid": pid,
-        "cmd": cmd,
-        "label": CMD_LABEL.get(cmd, cmd),
-        "started": started,
-        "last_rc": rc,
+        "running": job.running,
+        "pid": job.pid,
+        "cmd": job.cmd,
+        "label": CMD_LABEL.get(job.cmd, job.cmd),
+        "started": job.started,
+        "last_rc": job.last_rc,
         "external": external_active(runs),
         "version": version(),
         "log_file": log.name if log else "",
@@ -581,9 +593,8 @@ def start_job(cmd: str, force: bool = False, select: str = "", lessons: str = ""
     # 起两个 main.py、两个 Playwright 浏览器（表现为又弹出一个学习通）。
     # 用 START_LOCK 把「检查→建日志→拉起→登记」整段串行化。
     with START_LOCK:
-        with LOCK:
-            if PROC is not None and PROC.poll() is None:
-                return False, "已有任务在运行"
+        if _job_snapshot().running:
+            return False, "已有任务在运行"
         if FETCH_LOCK.locked():
             return False, "正在拉取课程，请完成后再启动任务"
         if not force and external_active():
@@ -759,9 +770,8 @@ def write_atomic(path: Path, data: bytes):
 
 def fetch_courses(force: bool = False) -> tuple[bool, str, list[dict]]:
     with START_LOCK:
-        with LOCK:
-            if PROC is not None and PROC.poll() is None:
-                return False, "请先等待当前任务结束，再拉取课程", []
+        if _job_snapshot().running:
+            return False, "请先等待当前任务结束，再拉取课程", []
         if not force and external_active():
             return False, "刷课实例正在运行，拉取课程要再开一个浏览器，容易触发多终端顶号。等这一轮跑完再拉。", []
         if not FETCH_LOCK.acquire(blocking=False):

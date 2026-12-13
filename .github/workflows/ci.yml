@@ -16,6 +16,7 @@ env:
 
 jobs:
   test:
+    timeout-minutes: 20
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -32,44 +33,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Install development dependencies
-        run: python -m pip install -r requirements-dev.txt
-      - name: Secret scan
-        run: python tools/check_secrets.py
-      - name: Offline suite with separately listed known failures
-        env:
-          CXLAB_TEST_COVERAGE: "1"
-        run: python -m coverage run -m pytest -q --check-inventory --junitxml=offline.xml
-      - name: Combine branch measurements
-        if: always()
-        run: python -m coverage combine
-      - name: Report branch coverage
-        if: always()
-        run: |
-          python -m coverage report
-          python -m coverage json
-          python tests/branch_report.py
-      - name: Build package
-        if: runner.os == 'Linux'
-        run: python tools/package.py
-
-      # 分发包必须"解压即用"：曾因打包排除规则漏掉 __init__.py 而无人发现
-      - name: Verify package is runnable
-        if: runner.os == 'Linux'
-        run: |
-          set -e
-          pkg=$(mktemp -d)
-          unzip -q dist/*.zip -d "$pkg"
-          cd "$pkg"/chaoxing-auto-study-*/
-          echo "--- import 检查 ---"
-          python -c "import cxlab, sys; print('cxlab', cxlab.__version__); assert cxlab.__version__"
-          echo "--- CLI 检查 ---"
-          python main.py --version
-          echo "--- 敏感文件不得入包 ---"
-          for f in tools/web_ui.html tools/web_ui.py webui.bat tools/windows_console_window.py; do
-            test -s "$f"
-          done
-          for f in config.yaml config.yaml.* state logs output data/question_pool.json data/answers.json; do
-            if [ -e "$f" ]; then echo "::error title=包内含敏感文件::$f"; exit 1; fi
-          done
-          echo "✔ 分发包可用"
+      - name: Install development and quality dependencies
+        run: python -m pip install -r requirements-quality.txt
+      - name: Check offline contracts, static analysis and actual distribution
+        run: python -B maintenance/quality.py --out "${{ runner.temp }}/cx-quality"

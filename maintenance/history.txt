@@ -1,0 +1,35 @@
+F01 tests/test_runner_contracts.py::test_dry_run_never_dispatches_work[chapters]
+F01 tests/test_runner_contracts.py::test_dry_run_never_dispatches_work[task_center]
+F01 tests/test_runner_contracts.py::test_dry_run_never_dispatches_work[both]
+F01 tests/test_runner_contracts.py::test_reject_unknown_homework_mode
+F02 tests/test_distribution.py::test_untracked_answers_excluded
+F03 tests/test_runner_contracts.py::test_quiz_stop_precedes_parsing
+F04 tests/test_runner_contracts.py::test_unknown_is_never_reported_done
+F05 tests/test_runner_contracts.py::test_retry_never_crosses_course
+F06 tests/test_persistence.py::test_mapping_round_trip
+F06 tests/test_persistence.py::test_unreadable_pool_preserves_bytes[False]
+F06 tests/test_persistence.py::test_unreadable_pool_preserves_bytes[True]
+F06 tests/test_persistence.py::test_controlled_writer_interleaving
+F07 tests/test_runner_contracts.py::test_cleanup_after_failure[pool]
+F07 tests/test_runner_contracts.py::test_cleanup_after_failure[report]
+F07 tests/test_runner_contracts.py::test_cleanup_after_failure[init]
+F07 tests/test_runner_contracts.py::test_partial_browser_construction
+F07 tests/test_runner_contracts.py::test_close_remaining_resources
+F08 tests/test_persistence.py::test_snapshot_failure
+F08 tests/test_persistence.py::test_same_second_reports[snapshot]
+F08 tests/test_persistence.py::test_same_second_reports[final]
+F09 tests/test_distribution.py::test_web_backup_ignored
+F09 tests/test_persistence.py::test_backup_removes_sensitive_marker[web]
+F09 tests/test_persistence.py::test_backup_removes_sensitive_marker[tiku]
+F09 tests/test_persistence.py::test_mask_final_exception_output
+F10 tests/test_distribution.py::test_staged_sensitive_field[index.txt]
+F10 tests/test_distribution.py::test_staged_sensitive_field[\u4e2d\u6587.txt]
+F11 tests/test_distribution.py::test_missing_console_entry[tools/web_ui.html]
+F11 tests/test_distribution.py::test_missing_console_entry[tools/web_ui.py]
+F11 tests/test_distribution.py::test_missing_console_entry[webui.bat]
+F12 tests/test_run_activity.py::test_watcher_checks_exit_status
+F13 tests/test_legacy.py::test_script[test_session_guard]
+F13 tests/test_legacy.py::test_script[test_quiz_and_retry]
+F14 tests/test_runner_contracts.py::test_browser_settings_checked_before_launch[window_width: bad]
+F14 tests/test_runner_contracts.py::test_browser_settings_checked_before_launch[headless: 'false']
+F15 tests/test_run_activity.py::test_discard_abandoned_incomplete_record

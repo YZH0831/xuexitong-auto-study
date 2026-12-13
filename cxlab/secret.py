@@ -16,17 +16,18 @@
 import base64
 import ctypes
 import sys
+from typing import TYPE_CHECKING, TypeGuard
 
 try:
     from ctypes import wintypes
 except ImportError:          # 非 Windows 平台（含 CI 的 Linux）：模块仍可导入，只是加解密不可用
-    wintypes = None
+    wintypes = None  # type: ignore[assignment]  # 运行时兼容无 wintypes 的 Python
 
 PREFIX = "dpapi:"
 # 附加熵：即使密文被同账户的其它程序读到，也需要知道这个常量才能解
 ENTROPY = b"cxlab-llm-key-v1"
 
-if wintypes is not None:
+if TYPE_CHECKING or wintypes is not None:
     class _DATA_BLOB(ctypes.Structure):
         _fields_ = [
             ("cbData", wintypes.DWORD),
@@ -36,7 +37,7 @@ else:                       # 占位：_lib() 在非 Windows 上会先抛异常�
     _DATA_BLOB = None
 
 
-def _available():
+def _available() -> bool:
     return sys.platform == "win32" and wintypes is not None
 
 
@@ -62,18 +63,18 @@ def _lib():
     return crypt32, kernel32
 
 
-def _to_blob(data):
+def _to_blob(data: bytes):
     """bytes -> (blob, 持有 buffer 的对象)。buffer 必须被持有，否则会被 GC 回收。"""
     buf = ctypes.create_string_buffer(data, len(data))
     blob = _DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
     return blob, buf
 
 
-def is_encrypted(value):
+def is_encrypted(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and value.startswith(PREFIX)
 
 
-def encrypt(plain):
+def encrypt(plain: object) -> str:
     """明文 -> 'dpapi:<base64>'。失败抛异常。"""
     if plain is None or plain == "":
         return ""
@@ -94,7 +95,7 @@ def encrypt(plain):
     return PREFIX + base64.b64encode(raw).decode("ascii")
 
 
-def decrypt(token):
+def decrypt(token: str) -> str:
     """'dpapi:<base64>' -> 明文。失败抛异常。"""
     if not is_encrypted(token):
         return token
@@ -116,7 +117,7 @@ def decrypt(token):
     return data.decode("utf-8")
 
 
-def resolve(value):
+def resolve(value: object) -> str:
     """配置里的 api_key 值 -> 明文。
 
     明文原样返回（向后兼容）；dpapi: 前缀则解密；解密失败返回 "" 并让上层报错，

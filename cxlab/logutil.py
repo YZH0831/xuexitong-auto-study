@@ -17,14 +17,14 @@ _MASK_RULES = [
 ]
 
 
-def mask_text(text):
+def mask_text(text: str) -> str:
     for pattern, replacement in _MASK_RULES:
         text = pattern.sub(replacement, text)
     return text
 
 
 class MaskFormatter(logging.Formatter):
-    def format(self, record):
+    def format(self, record: logging.LogRecord) -> str:
         # Tracebacks and stack_info are appended after logging filters run.
         return mask_text(super().format(record))
 
@@ -32,7 +32,7 @@ class MaskFormatter(logging.Formatter):
 class MaskFilter(logging.Filter):
     """把密钥/手机号从日志里抹掉——日志会被贴到 issue、也会留在本地很久。"""
 
-    def filter(self, record):
+    def filter(self, record: logging.LogRecord) -> bool:
         try:
             msg = record.getMessage()
         except Exception:  # noqa: BLE001
@@ -43,12 +43,13 @@ class MaskFilter(logging.Filter):
         return True
 
 
-def new_run_log(log_dir):
+def new_run_log(log_dir: str | Path) -> Path:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     return Path(log_dir).resolve() / f"run_{timestamp}_{os.getpid()}.log"
 
 
-def setup_logging(log_dir, level="INFO", *, logfile=None):
+def setup_logging(log_dir: str | Path, level: str = "INFO", *,
+                  logfile: str | Path | None = None) -> logging.Logger:
     logfile = new_run_log(log_dir) if logfile is None else Path(logfile)
     log_path = Path(log_dir)
     log_path.mkdir(parents=True, exist_ok=True)

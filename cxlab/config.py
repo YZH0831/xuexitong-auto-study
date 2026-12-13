@@ -212,7 +212,7 @@ _OPTIONAL_SECTIONS = {
 }
 
 
-def _deep_merge(base, override, prefix=""):
+def _deep_merge(base: dict, override: dict, prefix: str = "") -> dict:
     result = copy.deepcopy(base)
     for key, value in override.items():
         if isinstance(result.get(key), dict):
@@ -225,7 +225,7 @@ def _deep_merge(base, override, prefix=""):
     return result
 
 
-def _resolve_relative(cfg, base):
+def _resolve_relative(cfg: Config, base: Path) -> None:
     """把相对目录/文件路径解析到配置文件所在目录，保证在任意工作目录下运行都一致。"""
     for key in ("output_dir", "state_dir", "log_dir"):
         p = Path(str(cfg[key]))
@@ -237,7 +237,7 @@ def _resolve_relative(cfg, base):
             cfg["quiz"][key] = str((base / p).resolve())
 
 
-def parse_config(text, *, allow_empty=True):
+def parse_config(text: str, *, allow_empty: bool = True) -> Config:
     try:
         user_cfg = yaml.safe_load(text)
     except yaml.YAMLError as exc:
@@ -289,7 +289,7 @@ def parse_config(text, *, allow_empty=True):
     return cfg
 
 
-def load_config(path):
+def load_config(path: str | Path) -> Config:
     cfg_path = Path(path)
     try:
         cfg = parse_config(cfg_path.read_text(encoding="utf-8"))

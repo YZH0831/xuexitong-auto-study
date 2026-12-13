@@ -22,6 +22,7 @@ import json
 import re
 import time
 from pathlib import Path
+from typing import Any
 
 from .persistence import atomic_text, locked_update
 
@@ -34,7 +35,7 @@ _NEG_WORDS = ("不", "无", "未", "禁止", "不得", "不能", "错误", "非"
               "严禁", "勿", "切忌", "没", "除了")
 
 
-def _norm(text):
+def _norm(text: object) -> str:
     """归一化：统一小写、去空白与标点，便于题库匹配。"""
     if not text:
         return ""
@@ -44,7 +45,7 @@ def _norm(text):
     return s
 
 
-def _compatible(a, b):
+def _compatible(a: str, b: str) -> bool:
     """两个题干是否真的同一道题（避免"有权/无权""第五条/第六条"这类 0.9+ 相似题错配）。
 
     要求：长度比 ≥0.9 + 数字集合完全一致 + 否定词出现情况一致。
@@ -63,7 +64,7 @@ def _compatible(a, b):
     return True
 
 
-def _plausible(entry):
+def _plausible(entry: dict) -> bool:
     """按题型做最基本的合法性校验，挡住明显脏数据（如判断题答案 "AC"）。"""
     ans = str(entry.get("answer") or "").strip()
     qtype = entry.get("type") or ""
@@ -80,15 +81,15 @@ class QuestionBank:
         self.log = log
         self.answers_file = Path(answers_file)
         self.pool_file = Path(pool_file)
-        self.entries = {}     # 归一化题干 -> {"answer","type","source"}
-        self._new_records = []
-        self._purge_unverified = set()
-        self._purged = set()  # 被平台判错、落盘时要从池文件里删掉的题干
+        self.entries: dict[str, dict[str, str]] = {}     # 归一化题干 -> {"answer","type","source"}
+        self._new_records: list[dict[str, Any]] = []
+        self._purge_unverified: set[str] = set()
+        self._purged: set[str] = set()  # 被平台判错、落盘时要从池文件里删掉的题干
         self._dirty = False
         self._load()
 
     # ---------------- 加载 ----------------
-    def _load(self):
+    def _load(self) -> None:
         for path in (self.answers_file, self.pool_file):
             if not path.exists():
                 continue
@@ -152,7 +153,7 @@ class QuestionBank:
         return True
 
     # ---------------- 查询 ----------------
-    def lookup(self, stem):
+    def lookup(self, stem: str) -> dict | None:
         """查答案。优先返回"已验证"的条目（来自结果页回读等），
         未验证答案只在没有更好来源时使用（调用方应据此再核对）。
 
@@ -228,7 +229,7 @@ class QuestionBank:
         self._new_records.append({**rec, "stem": stem, "ts": time.strftime("%Y-%m-%d %H:%M:%S")})
         self._dirty = True
 
-    def forget(self, stem, only_unverified=True):
+    def forget(self, stem: str, only_unverified: bool = True) -> bool:
         """忘掉某题的答案：平台判错后调用，避免错答案被反复命中。
 
         only_unverified=True 时只删未验证来源（online / llm / online_conflict），
@@ -256,14 +257,14 @@ class QuestionBank:
                 self._purge_unverified.add(key)
         return removed
 
-    def save_pool(self):
+    def save_pool(self) -> None:
         if not self._new_records and not self._purged:
             return
         self.pool_file.parent.mkdir(parents=True, exist_ok=True)
         with locked_update(self.pool_file):
             self._save_locked()
 
-    def _save_locked(self):
+    def _save_locked(self) -> None:
         # Always reread under lock. Only a missing file is a new pool.
         try:
             data = json.loads(self.pool_file.read_text(encoding="utf-8"))
@@ -290,7 +291,7 @@ class QuestionBank:
             # A different writer may have verified this record since forget().
             existing = [it for it in existing if _norm(it["stem"]) not in self._purged
                         or (_norm(it["stem"]) in self._purge_unverified and it.get("source") in TRUSTED)]
-        merged = {}
+        merged: dict[str, dict[str, Any]] = {}
         for item in list(existing) + list(self._new_records):
             if not isinstance(item, dict):
                 continue
@@ -308,7 +309,7 @@ class QuestionBank:
             if new_rank > old_rank or (new_rank == old_rank
                                        and str(item.get("ts") or "") >= str(old.get("ts") or "")):
                 merged[k] = item
-        output = list(merged.values())
+        output: list[dict[str, Any]] | dict[str, Any] = list(merged.values())
         if isinstance(data, dict) and "questions" in data:
             output = {**data, "questions": output}
         atomic_text(self.pool_file, json.dumps(output, ensure_ascii=False, indent=2))
@@ -323,5 +324,5 @@ class QuestionBank:
         self._dirty = False
 
     @property
-    def size(self):
+    def size(self) -> int:
         return len(self.entries)

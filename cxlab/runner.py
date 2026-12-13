@@ -110,7 +110,7 @@ class Runner:
         self.platform_total = 0
         self._course_index = 0
         self._chapter_results = {}
-        self._unconfirmed = set()
+        self._unconfirmed: set[str] = set()
         self._cancelled = False
         self.done_this_run = []
         self.skipped_this_run = []      # 本次新完成的知识点标题
@@ -156,7 +156,7 @@ class Runner:
             log.info("运行结束 exit_code=%s outcome=%s", self.exit_code, self._outcome())
         return self.exit_code or result
 
-    def _outcome(self):
+    def _outcome(self) -> str:
         if self.exit_code:
             return {2: "safety_stop", 130: "interrupted"}.get(self.exit_code, "failed")
         if self._cancelled:
@@ -217,7 +217,7 @@ class Runner:
             courses = course_mod.choose_courses(self.session, cfg, log, getattr(self.args, "select", ""))
             statuses = cfg.get("_course_status") or []
             if statuses:
-                counts = {}
+                counts: dict[str, int] = {}
                 for _, st, _ in statuses:
                     counts[st] = counts.get(st, 0) + 1
                 summary = "、".join(f"{course_mod.STATUS_LABELS.get(k, k)} {v} 门"
@@ -1854,7 +1854,7 @@ class Runner:
         note = f"{prefix} {len(results)}/{total} 个小任务点" + (f"；{detail}" if detail else "")
         return status, note, ctype
 
-    def _record_chapter(self, ch, status, note):
+    def _record_chapter(self, ch: course_mod.Chapter, status: str, note: str | None) -> None:
         # 标题不是标识。事件仍按时间追加，汇总按课程序号和章节 ID 取最后一次。
         if not hasattr(self, "_chapter_results"):
             self._chapter_results = {}

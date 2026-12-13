@@ -27,12 +27,12 @@ from concurrent.futures import ThreadPoolExecutor
 from enum import Enum, auto
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 try:
     import yaml
 except ImportError:  # pragma: no cover - 仅极端缺依赖环境触发
-    yaml = None
+    yaml = None  # type: ignore[assignment]  # 缺少 PyYAML 时控制台仍可报告错误
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = ROOT / "tools"
@@ -466,7 +466,7 @@ def tail_text(path: Path | None, n: int = 240) -> list[str]:
 
 
 LOG_TAIL_LOCK = threading.Lock()
-LOG_TAILS = {}
+LOG_TAILS: dict[Path, tuple[tuple[int, ...], int, list[str]]] = {}
 LOG_VIEW_LINES = 260
 
 
@@ -610,9 +610,11 @@ def start_job(cmd: str, force: bool = False, select: str = "", lessons: str = ""
         if lessons.strip():
             argv += ["--lessons", lessons.strip()]
         try:
-            kw = {"cwd": str(ROOT), "stdin": subprocess.PIPE,
-                  "stdout": fh, "stderr": subprocess.STDOUT,
-                  "env": {**_child_env(), CONSOLE_OWNER_ENV: CONSOLE_OWNER}}
+            kw: dict[str, Any] = {
+                "cwd": str(ROOT), "stdin": subprocess.PIPE,
+                "stdout": fh, "stderr": subprocess.STDOUT,
+                "env": {**_child_env(), CONSOLE_OWNER_ENV: CONSOLE_OWNER},
+            }
             if os.name == "nt":
                 kw["creationflags"] = (NO_WINDOW
                                        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))

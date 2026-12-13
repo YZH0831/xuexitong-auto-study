@@ -25,9 +25,9 @@ import base64
 import hashlib
 import json
 import re
-import unicodedata
 from io import BytesIO
 from pathlib import Path
+from typing import TypedDict
 
 # 康熙部首 → 对应汉字（还原后统一替换，避免出现部首字形）
 KX_RADICALS_TAB = str.maketrans(
@@ -56,15 +56,21 @@ FONT_BASE64_PATTERN = re.compile(r"base64,([\w\W]+?)['\"]")
 FONT_DATA_PREFIX = "data:application/font-ttf;charset=utf-8;base64,"
 STYLE_ID = "cxSecretStyle"
 
-_ref_cache = {"path": None, "hash2char": {}}
+
+class _ReferenceCache(TypedDict):
+    path: str | None
+    hash2char: dict[str, str]
 
 
-def load_reference_table(path, log=None):
+_ref_cache: _ReferenceCache = {"path": None, "hash2char": {}}
+
+
+def load_reference_table(path: str | Path, log=None) -> dict[str, str]:
     """加载标准字形表（字形哈希 → 字符），带缓存。"""
     path = str(path)
     if _ref_cache["path"] == path and _ref_cache["hash2char"]:
         return _ref_cache["hash2char"]
-    hash2char = {}
+    hash2char: dict[str, str] = {}
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         for char_name, glyph_hash in data.items():
@@ -80,7 +86,7 @@ def load_reference_table(path, log=None):
     return hash2char
 
 
-def _name_to_char(name):
+def _name_to_char(name: str | None) -> str | None:
     """字形名 → 字符：支持 uniXXXX 与直接字符名（如 'A'）。"""
     if not name:
         return None
@@ -94,7 +100,7 @@ def _name_to_char(name):
     return None
 
 
-def hash_glyph(glyph):
+def hash_glyph(glyph) -> str:
     """字形轮廓坐标 + 标志位 的 MD5（与参考实现一致）。"""
     try:
         if glyph.numberOfContours <= 0:
@@ -115,7 +121,7 @@ def hash_glyph(glyph):
         return ""
 
 
-def font2map(font_data):
+def font2map(font_data) -> dict[str, str]:
     """解析字体（路径/BytesIO/dataURL 字符串）→ {字形名: 轮廓哈希}。"""
     from fontTools.ttLib import TTFont
 
@@ -131,7 +137,7 @@ def font2map(font_data):
     return result
 
 
-def font2cmap(font_data):
+def font2cmap(font_data) -> dict[str, str]:
     """读 cmap：{页面实际字符: 字形名}。
 
     不再假设字形一定叫 uniXXXX——超星若在 cmap 里把随机码位映射到
@@ -145,7 +151,7 @@ def font2cmap(font_data):
         return {chr(cp): name for cp, name in best.items() if 0 <= cp <= 0x10FFFF}
 
 
-def extract_font_css(html):
+def extract_font_css(html: str | None) -> str | None:
     """从页面 HTML 里取出内嵌字体的 base64 数据。"""
     if not html:
         return None
@@ -164,7 +170,7 @@ class FontDecoder:
         self.cmap = cmap or {}
 
     @staticmethod
-    def detect(html):
+    def detect(html: str | None) -> bool:
         """页面是否使用了加密字体。"""
         if not html:
             return False

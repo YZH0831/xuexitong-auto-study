@@ -83,10 +83,11 @@ class Guard:
             host = address[0] if isinstance(address, tuple) else address
             if not self.loopback or host != "127.0.0.1":
                 self.deny(event)
-        elif event in {"os.system", "os.startfile", "os.exec", "os.posix_spawn", "urllib.Request",
+        elif event in {"os.system", "os.startfile", "os.exec", "urllib.Request",
                        "webbrowser.open"}:
             self.deny(event)
-        elif event == "subprocess.Popen":
+        # Python 3.13 can emit both events for one approved subprocess.
+        elif event in {"subprocess.Popen", "os.posix_spawn"}:
             executable, command = args[:2]
             if executable is None:
                 # Windows sends the command line instead of an executable.

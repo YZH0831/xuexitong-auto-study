@@ -4,6 +4,9 @@ import runpy
 import sys
 from pathlib import Path
 
+# coverage run on Python 3.10 may omit the script directory from sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from inventory import LEGACY
 from offline import Guard, ROOT, TESTS, clean_environment
 

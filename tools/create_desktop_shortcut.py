@@ -87,7 +87,7 @@ def main() -> int:
             [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive",
              "-EncodedCommand", encoded_script],
             env=env,
-            timeout=20,
+            timeout=60,
         ).returncode
     except (OSError, subprocess.TimeoutExpired) as exc:
         parser.error(f"无法创建桌面快捷方式：{exc}")

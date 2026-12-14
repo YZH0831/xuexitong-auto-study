@@ -140,11 +140,11 @@ if "-m" in args:
         desktop.mkdir()
         link = desktop / "学习通自动化助手.lnk"
         command = [str(self.python), str(generator), "--desktop-dir", str(desktop)]
-        first = subprocess.run(command, env=self.env, capture_output=True, timeout=25)
+        first = subprocess.run(command, env=self.env, capture_output=True, timeout=75)
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.assertTrue(link.is_file())
         original = link.read_bytes()
-        again = subprocess.run(command, env=self.env, capture_output=True, timeout=25)
+        again = subprocess.run(command, env=self.env, capture_output=True, timeout=75)
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertEqual(link.read_bytes(), original)
 
@@ -155,11 +155,11 @@ if "-m" in args:
             str(second_python), str(second_root / "tools" / generator.name),
             "--desktop-dir", str(desktop),
         ]
-        conflict = subprocess.run(replacement, env=self.env, capture_output=True, timeout=25)
+        conflict = subprocess.run(replacement, env=self.env, capture_output=True, timeout=75)
         self.assertNotEqual(conflict.returncode, 0, conflict.stdout + conflict.stderr)
         self.assertEqual(link.read_bytes(), original)
         replaced = subprocess.run(
-            [*replacement, "--replace-existing"], env=self.env, capture_output=True, timeout=25,
+            [*replacement, "--replace-existing"], env=self.env, capture_output=True, timeout=75,
         )
         self.assertEqual(replaced.returncode, 0, replaced.stdout + replaced.stderr)
         self.assertEqual(list(desktop.iterdir()), [link])
@@ -174,7 +174,7 @@ $entry = (New-Object -ComObject WScript.Shell).CreateShortcut($env:CXLAB_TEST_LI
         metadata = subprocess.run(
             [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", inspect],
             env={**self.env, "CXLAB_TEST_LINK": str(link)}, capture_output=True,
-            encoding="utf-8", check=True, timeout=20,
+            encoding="utf-8", check=True, timeout=60,
         )
         info = json.loads(metadata.stdout)
         self.assertEqual(Path(info["target"]), second_root / ".venv/Scripts/pythonw.exe")

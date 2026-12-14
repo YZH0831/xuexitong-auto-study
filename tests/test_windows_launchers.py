@@ -14,7 +14,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 @unittest.skipUnless(os.name == "nt", "Windows launcher integration")
 class WindowsLauncherTests(unittest.TestCase):
     def setUp(self):
-        sandbox = tempfile.TemporaryDirectory(prefix="cx-launchers-")
+        sandbox = tempfile.TemporaryDirectory(prefix="cx-")
         self.addCleanup(sandbox.cleanup)
         self.root = Path(sandbox.name) / "项目 (Windows)"
         self.root.mkdir()
@@ -132,7 +132,7 @@ if "-m" in args:
                 self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
                 self.assertIn(expected, result.stdout)
 
-    def test_shortcut_recreation_preserves_unknown_link_until_explicit_replace(self):
+    def test_shortcut_replace(self):
         generator = self.copy("tools/create_desktop_shortcut.py")
         (self.tools / "web_ui.py").touch()
         self.install_python()

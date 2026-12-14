@@ -84,7 +84,7 @@ def main() -> int:
     encoded_script = base64.b64encode(SHORTCUT_SCRIPT.encode("utf-16-le")).decode("ascii")
     try:
         return subprocess.run(
-            [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive",
+            [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Sta",
              "-EncodedCommand", encoded_script],
             env=env,
             timeout=60,

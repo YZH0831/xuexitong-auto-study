@@ -77,7 +77,7 @@ def run(folder: Path, release: bool, report: dict):
     xml = folder / "offline.xml"
     env["CXLAB_TEST_COVERAGE"] = "1"
     rc = step("pytest", "-m", "coverage", "run", "-m", "pytest", "-q", "--check-inventory",
-              "--tb=short", f"--junitxml={xml}", *(["--runxfail"] if release else []), check=False)
+              "--tb=short", f"--basetemp={folder / 'tmp'}", f"--junitxml={xml}", *(["--runxfail"] if release else []), check=False)
     report["step"] = "inventory"
     report["tests"] = assess(xml, inventory, history, windows=os.name == "nt")
     require(rc == 0 and report["tests"]["ok"], "Offline suite or execution inventory failed")

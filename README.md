@@ -3,7 +3,7 @@
 ![CI](https://github.com/YZH0831/xuexitong-auto-study/actions/workflows/ci.yml/badge.svg)
 ![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)
 ![License](https://img.shields.io/badge/license-GPL--3.0-green)
-![Version](https://img.shields.io/badge/version-v1.3.6-orange)
+![Version](https://img.shields.io/badge/version-v1.3.7-orange)
 
 > 用 **真实浏览器**（Playwright 驱动本机 Edge）完成学习通/超星课程的视频、音频、课件、章节测验，
 > 带**字体混淆解码**、**选项顺序对齐**、**题库→大模型→双源搜题→兜底推理**四级答题链路，
@@ -19,13 +19,14 @@
 > local web console, hardened submission evidence and answer-bank integrity.
 > Windows/macOS/Linux, GPL-3.0.
 
-当前版本：**v1.3.6**（2026-12-14）｜平台：Windows 10/11（另有 macOS/Linux 的 `.sh` 脚本）｜许可：GPL-3.0
+当前版本：**v1.3.7**（2026-12-14）｜平台：Windows 10/11（另有 macOS/Linux 的 `.sh` 脚本）｜许可：GPL-3.0
 GitHub 仓库：https://github.com/YZH0831/xuexitong-auto-study
 
 ## 更新说明
 
 已发布的分发包可在 [Releases](https://github.com/YZH0831/xuexitong-auto-study/releases) 下载。解压覆盖可升级，分发包不包含 `config.yaml` 等本地配置。
 
+- **v1.3.7**：正式发布前覆盖 Windows / Ubuntu 与 Python 3.10、3.12、3.13；保留候选包校验，运行功能不变。
 - **v1.3.6**：修复试运行、保护停止及私人文件分发问题，完善状态记录、离线回归与发布检查。
 - **v1.3.5**：优化 Windows 桌面入口和本地控制台，新增 pythonw 桌面快捷方式、准确区分运行中的任务和已结束任务，减少空闲时的日志读取。
 - **v1.3.4**：提交安全加固——逐题核对写入结果、平台提示漏答时绝不交卷、章节未切换到位时停止推进、视频弹题判错后本轮不再重复提交。

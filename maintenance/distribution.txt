@@ -9,6 +9,7 @@
 .github/release-notes/v1.3.4.md
 .github/release-notes/v1.3.5.md
 .github/release-notes/v1.3.6.md
+.github/release-notes/v1.3.7.md
 .github/workflows/ci.yml
 .github/workflows/purge-artifacts.yml
 .github/workflows/release.yml

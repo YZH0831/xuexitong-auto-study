@@ -25,5 +25,5 @@ publish.bat 调用 tools/publish.py，使用当前分支。tools/publish.sh 沿�
 - 重建同名发布可能先删除原发布。清理制品的工作流也具有删除权限。执行这类操作需单独授权。失败时保留证据，先恢复到验证过的提交再决定是否重发。
 
 ~~~text
-python -B maintenance/quality.py --archive dist/chaoxing-auto-study-v1.3.5.zip --tag v1.3.5
+python -B maintenance/quality.py --archive dist/chaoxing-auto-study-v1.3.6.zip --tag v1.3.6
 ~~~

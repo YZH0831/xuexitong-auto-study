@@ -17,9 +17,7 @@ class WindowsLauncherTests(unittest.TestCase):
     def setUp(self):
         sandbox = tempfile.TemporaryDirectory(prefix="cx-")
         self.addCleanup(sandbox.cleanup)
-        # WScript.Shell resolves executable targets through the host shell locale.
-        name = "Project (Windows)" if self._testMethodName == "test_shortcut_replace" else "项目 (Windows)"
-        self.root = Path(sandbox.name) / name
+        self.root = Path(sandbox.name) / "项目 (Windows)"
         self.root.mkdir()
         self.tools = self.root / "tools"
         self.tools.mkdir()
@@ -139,7 +137,7 @@ if "-m" in args:
         generator = self.copy("tools/create_desktop_shortcut.py")
         (self.tools / "web_ui.py").touch()
         self.install_python()
-        desktop = self.root.parent / "desktop"
+        desktop = self.root.parent / "桌面"
         desktop.mkdir()
         link = desktop / "学习通自动化助手.lnk"
         command = [str(self.python), str(generator), "--desktop-dir", str(desktop)]
@@ -151,7 +149,7 @@ if "-m" in args:
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertEqual(link.read_bytes(), original)
 
-        second_root = self.root.parent / "moved project"
+        second_root = self.root.parent / "移动 project"
         shutil.copytree(self.root, second_root)
         second_python = second_root / ".venv/Scripts/python.exe"
         replacement = [
@@ -170,8 +168,9 @@ if "-m" in args:
         powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         inspect = r"""
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$entry = (New-Object -ComObject WScript.Shell).CreateShortcut($env:CXLAB_TEST_LINK)
-[pscustomobject]@{target=$entry.TargetPath; args=$entry.Arguments; root=$entry.WorkingDirectory} |
+$folder = (New-Object -ComObject Shell.Application).NameSpace([IO.Path]::GetDirectoryName($env:CXLAB_TEST_LINK))
+$entry = $folder.ParseName([IO.Path]::GetFileName($env:CXLAB_TEST_LINK)).GetLink
+[pscustomobject]@{target=$entry.Path; args=$entry.Arguments; root=$entry.WorkingDirectory} |
     ConvertTo-Json -Compress
 """
         metadata = subprocess.run(

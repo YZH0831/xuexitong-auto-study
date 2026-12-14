@@ -20,13 +20,68 @@ if (-not $desktop -or -not (Test-Path -LiteralPath $desktop -PathType Container)
 }
 $path = Join-Path $desktop '学习通自动化助手.lnk'
 $arguments = '"' + $env:CXLAB_SHORTCUT_UI + '" --desktop'
-$shell = New-Object -ComObject WScript.Shell
+# Use the wide Shell Link API for both the .lnk filename and its contents.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Text;
+
+[ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+class ShellLink {}
+
+[ComImport, Guid("000214F9-0000-0000-C000-000000000046"),
+ InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IShellLinkW {
+    void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int size, IntPtr data, uint flags);
+    void GetIDList(out IntPtr list);
+    void SetIDList(IntPtr list);
+    void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder text, int size);
+    void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string text);
+    void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder dir, int size);
+    void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string dir);
+    void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder args, int size);
+    void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string args);
+    void GetHotkey(out short key);
+    void SetHotkey(short key);
+    void GetShowCmd(out int cmd);
+    void SetShowCmd(int cmd);
+    void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int size, out int index);
+    void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
+    void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
+    void Resolve(IntPtr window, uint flags);
+    void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
+}
+
+public static class DesktopLink {
+    public static bool Matches(string file, string target, string args, string root) {
+        var link = (IShellLinkW)new ShellLink();
+        try {
+            ((IPersistFile)link).Load(file, 0);
+            var value = new StringBuilder(32768);
+            link.GetPath(value, value.Capacity, IntPtr.Zero, 4); // SLGP_RAWPATH
+            if (!String.Equals(value.ToString(), target, StringComparison.OrdinalIgnoreCase)) return false;
+            link.GetArguments(value.Clear(), value.Capacity);
+            if (value.ToString() != args) return false;
+            link.GetWorkingDirectory(value.Clear(), value.Capacity);
+            return String.Equals(value.ToString(), root, StringComparison.OrdinalIgnoreCase);
+        } finally { Marshal.ReleaseComObject(link); }
+    }
+    public static void Create(string file, string target, string args, string root) {
+        var link = (IShellLinkW)new ShellLink();
+        try {
+            link.SetPath(target);
+            link.SetArguments(args);
+            link.SetWorkingDirectory(root);
+            link.SetDescription("打开学习通自动化助手的本地控制台");
+            ((IPersistFile)link).Save(file, true);
+        } finally { Marshal.ReleaseComObject(link); }
+    }
+}
+'@
 $exists = Test-Path -LiteralPath $path
 if ($exists) {
-    $previous = $shell.CreateShortcut($path)
-    if ($previous.TargetPath -eq $env:CXLAB_SHORTCUT_PYTHON -and
-        $previous.Arguments -ceq $arguments -and
-        $previous.WorkingDirectory -eq $env:CXLAB_SHORTCUT_ROOT) {
+    if ([DesktopLink]::Matches($path, $env:CXLAB_SHORTCUT_PYTHON, $arguments, $env:CXLAB_SHORTCUT_ROOT)) {
         Write-Output "桌面快捷方式已就绪：$path"
         exit 0
     }
@@ -36,12 +91,7 @@ if ($exists) {
 }
 $temporary = Join-Path $desktop ('.cxlab-' + [Guid]::NewGuid().ToString('N') + '.lnk')
 try {
-    $shortcut = $shell.CreateShortcut($temporary)
-    $shortcut.TargetPath = $env:CXLAB_SHORTCUT_PYTHON
-    $shortcut.Arguments = $arguments
-    $shortcut.WorkingDirectory = $env:CXLAB_SHORTCUT_ROOT
-    $shortcut.Description = '打开学习通自动化助手的本地控制台'
-    $shortcut.Save()
+    [DesktopLink]::Create($temporary, $env:CXLAB_SHORTCUT_PYTHON, $arguments, $env:CXLAB_SHORTCUT_ROOT)
     if ($exists) {
         # File.Replace 需要指定备份路径。替换失败时保留备份以便恢复。
         $backup = "$temporary.previous"

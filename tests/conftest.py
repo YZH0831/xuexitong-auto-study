@@ -9,19 +9,6 @@ import pytest
 from inventory import LEGACY, LIVE
 from offline import Guard, clean_environment
 
-# Shell COM needs the registered profile on a disposable GitHub Windows runner.
-_HOSTED_SHELL_PROFILE = {
-    key: os.environ[key] for key in ("USERPROFILE", "APPDATA", "LOCALAPPDATA")
-    if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-    and key in os.environ
-}
-
-
-@pytest.fixture
-def hosted_shell_profile():
-    return _HOSTED_SHELL_PROFILE.copy()
-
-
 collect_ignore = [name + ".py" for name in LEGACY + LIVE]
 
 

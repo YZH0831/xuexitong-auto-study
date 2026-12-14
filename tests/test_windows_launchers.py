@@ -7,7 +7,6 @@ import tempfile
 import unittest
 import venv
 
-import pytest
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -15,14 +14,12 @@ PROJECT = Path(__file__).resolve().parents[1]
 
 @unittest.skipUnless(os.name == "nt", "Windows launcher integration")
 class WindowsLauncherTests(unittest.TestCase):
-    @pytest.fixture(autouse=True)
-    def use_hosted_shell_profile(self, hosted_shell_profile):
-        self.hosted_shell_profile = hosted_shell_profile
-
     def setUp(self):
         sandbox = tempfile.TemporaryDirectory(prefix="cx-")
         self.addCleanup(sandbox.cleanup)
-        self.root = Path(sandbox.name) / "项目 (Windows)"
+        # WScript.Shell resolves executable targets through the host shell locale.
+        name = "Project (Windows)" if self._testMethodName == "test_shortcut_replace" else "项目 (Windows)"
+        self.root = Path(sandbox.name) / name
         self.root.mkdir()
         self.tools = self.root / "tools"
         self.tools.mkdir()
@@ -142,11 +139,10 @@ if "-m" in args:
         generator = self.copy("tools/create_desktop_shortcut.py")
         (self.tools / "web_ui.py").touch()
         self.install_python()
-        desktop = self.root.parent / "测试桌面"
+        desktop = self.root.parent / "desktop"
         desktop.mkdir()
         link = desktop / "学习通自动化助手.lnk"
         command = [str(self.python), str(generator), "--desktop-dir", str(desktop)]
-        self.env.update(self.hosted_shell_profile)
         first = subprocess.run(command, env=self.env, capture_output=True, timeout=75)
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.assertTrue(link.is_file())

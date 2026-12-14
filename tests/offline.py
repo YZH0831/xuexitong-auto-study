@@ -101,6 +101,12 @@ class Guard:
         import urllib.request
         import webbrowser
 
+        # On older Windows Python, JUnit's platform.node() calls cmd /c ver.
+        # Populate the standard library cache before restricting child processes.
+        if sys.platform == "win32" and sys.version_info[:2] == (3, 10):
+            import platform
+            platform.node()
+
         def blocked(*args, **kwargs):
             self.deny("browser or URL access")
 
